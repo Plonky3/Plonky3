@@ -48,6 +48,12 @@ class CheckCliTests(unittest.TestCase):
             ["+ cargo test --doc -p p3-util"],
         )
 
+    def test_missing_target_feature_value_reports_a_cli_error(self):
+        result = self.run_check("--dry-run", "test", "--target-feature", "--parallel")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("argument --target-feature: expected one argument", result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_generated_package_lists_are_forwarded_without_shell_parsing(self):
         self.assertEqual(
             self.dry_run_lines("test", "--packages", "p3-util,p3-matrix")[0],
@@ -765,6 +771,14 @@ class TargetFeatureTests(unittest.TestCase):
         separated = _run_dry(["test", "--package", "p3-keccak", "--target-feature", "-sha3"])
         self.assertEqual(joined, separated)
         self.assertIn("+ RUSTFLAGS += -C target-feature=-sha3", joined)
+
+    def test_target_feature_does_not_consume_next_option(self):
+        import check  # noqa: PLC0415
+
+        for option in ("--parallel", "--help", "--package", "-h", "--"):
+            with self.subTest(option=option):
+                args = ["test", "--target-feature", option]
+                self.assertEqual(check.attach_leading_minus_values(args), args)
 
     def test_a_requested_feature_outranks_an_inherited_disable(self):
         # The last setting of a feature is the one that takes effect.
