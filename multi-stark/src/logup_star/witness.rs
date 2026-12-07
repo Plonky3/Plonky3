@@ -393,11 +393,9 @@ mod tests {
                     }
                 }
                 BlockRole::Table => {
-                    for entry in 0..1 << fixture.table_variables {
-                        assert_eq!(
-                            numerator.as_slice()[offset + entry],
-                            built.pushforwards[0][entry]
-                        );
+                    let pushforward = &built.pushforwards[0][..1 << fixture.table_variables];
+                    for (entry, &value) in pushforward.iter().enumerate() {
+                        assert_eq!(numerator.as_slice()[offset + entry], value);
                         // Negated, which is what makes an honest statement sum to zero.
                         assert_eq!(
                             denominator.as_slice()[offset + entry],

@@ -1321,9 +1321,9 @@ mod tests {
             .challenges
             .push(transcript.delegate_initial_fold(delegate_stub));
 
-        for round in 0..shape.n_rounds() {
+        for (round, answers) in carried.ood_answers[..shape.n_rounds()].iter().enumerate() {
             transcript.commitment(DIGEST);
-            for &answer in &carried.ood_answers[round] {
+            for &answer in answers {
                 played.challenges.push(transcript.ood_point());
                 transcript.ood_answer(answer);
             }
@@ -1799,9 +1799,9 @@ mod tests {
             let mut transcript =
                 WhirProverTranscript::<Ch, F, EF>::new(&mut challenger, shape.clone());
             let _folded = transcript.delegate_initial_fold(delegate_stub);
-            for round in 0..shape.n_rounds() {
+            for (round, answers) in carried.ood_answers[..shape.n_rounds()].iter().enumerate() {
                 transcript.commitment(DIGEST);
-                for &answer in &carried.ood_answers[round] {
+                for &answer in answers {
                     let _point = transcript.ood_point();
                     transcript.ood_answer(answer);
                 }
@@ -1874,9 +1874,9 @@ mod tests {
         let mut transcript =
             WhirVerifierTranscript::<Ch, F, EF>::new(&mut challenger, shape.clone());
         let _folded = transcript.delegate_initial_fold(delegate_stub);
-        for round in 0..shape.n_rounds() {
+        for (round, answers) in carried.ood_answers[..shape.n_rounds()].iter().enumerate() {
             transcript.commitment(DIGEST);
-            for &answer in &carried.ood_answers[round] {
+            for &answer in answers {
                 let _point = transcript.ood_point();
                 transcript.ood_answer(answer);
             }

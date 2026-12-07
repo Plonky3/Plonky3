@@ -2001,13 +2001,13 @@ mod tests {
             .challenges
             .push(transcript.delegate_initial_fold(delegate_stub));
 
-        for round in 0..shape.n_rounds() {
+        for (round, answers) in carried.ood_answers[..shape.n_rounds()].iter().enumerate() {
             // Two commitments open the round: the new oracle and its code-switch mask.
             transcript.oracle_commitment(DIGEST);
             transcript.switch_mask_commitment(DIGEST);
 
             // Each private answer is bound before the next point is drawn.
-            for &answer in &carried.ood_answers[round] {
+            for &answer in answers {
                 played.challenges.push(transcript.ood_point());
                 transcript.ood_answer(answer);
             }
@@ -2617,10 +2617,10 @@ mod tests {
                 ZkWhirProverTranscript::<Ch, F, EF>::new(&mut challenger, shape.clone());
             let _alpha = transcript.initial_batching();
             let _folded = transcript.delegate_initial_fold(delegate_stub);
-            for round in 0..shape.n_rounds() {
+            for (round, answers) in carried.ood_answers[..shape.n_rounds()].iter().enumerate() {
                 transcript.oracle_commitment(DIGEST);
                 transcript.switch_mask_commitment(DIGEST);
-                for &answer in &carried.ood_answers[round] {
+                for &answer in answers {
                     let _point = transcript.ood_point();
                     transcript.ood_answer(answer);
                 }

@@ -406,7 +406,6 @@ mod tests {
     use p3_binary_field::Poly192;
     use p3_commit::Encoder;
     use p3_field::PrimeCharacteristicRing;
-    use p3_matrix::Matrix;
     use p3_matrix::dense::RowMajorMatrix;
     use p3_multilinear_util::poly::Poly;
     use p3_sumcheck::constraints::statement::SelectStatement;
@@ -502,7 +501,7 @@ mod tests {
             let encoded =
                 domain.encode_batch(RowMajorMatrix::new(coefficients.clone(), 1), log_inv_rate);
 
-            for index in 0..encoded.height() {
+            for (index, &value) in encoded.values.iter().enumerate() {
                 let WhirQueryPoint::Multilinear(point) =
                     WhirDomain::<Poly64, Poly192>::query_point(&domain, 3 + log_inv_rate, 3, index)
                 else {
@@ -512,7 +511,7 @@ mod tests {
                 // The selector must recover the encoded row at every domain index.
                 let poly = Poly::new(coefficients.clone());
                 let mut statement = SelectStatement::initialize(3);
-                statement.add_point_constraint(point.clone(), encoded.values[index]);
+                statement.add_point_constraint(point.clone(), value);
                 assert!(statement.verify(&poly));
 
                 // A changed codeword value must fail the same selector identity.
@@ -558,7 +557,7 @@ mod tests {
         let domain: BinaryWhirDomain<BinaryField32> = BinaryWhirDomain::default();
         let encoded = domain.encode_batch(RowMajorMatrix::new(coefficients.clone(), 1), 2);
 
-        for index in 0..encoded.height() {
+        for (index, &value) in encoded.values.iter().enumerate() {
             let WhirQueryPoint::Multilinear(point) =
                 WhirDomain::<BinaryField32, BinaryField128>::query_point(&domain, 5, 3, index)
             else {
@@ -566,7 +565,7 @@ mod tests {
             };
             let poly = Poly::new(coefficients.clone());
             let mut statement = SelectStatement::initialize(3);
-            statement.add_point_constraint(point, encoded.values[index]);
+            statement.add_point_constraint(point, value);
             assert!(statement.verify(&poly));
         }
     }
