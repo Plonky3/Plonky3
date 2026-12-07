@@ -199,6 +199,8 @@ impl<AB: AirBuilder> Air<AB> for KeccakAir {
         }));
 
         // Enforce that this round's output equals the next round's input.
+        // `x` and `y` also index `a_prime_prime_prime`; the x-major nesting sets the constraint order.
+        #[allow(clippy::needless_range_loop)]
         for x in 0..5 {
             for y in 0..5 {
                 builder

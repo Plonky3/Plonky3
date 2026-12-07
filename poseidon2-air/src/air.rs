@@ -624,8 +624,7 @@ mod tests {
         let mut state = cols.inputs;
         GenericPoseidon2LinearLayersBabyBear::external_linear_layer(&mut state);
 
-        for r in 0..HALF_FULL_ROUNDS {
-            let round = &mut cols.beginning_full_rounds[r];
+        for (r, round) in cols.beginning_full_rounds.iter_mut().enumerate() {
             replay_full_round(
                 &mut state,
                 round,
@@ -639,8 +638,7 @@ mod tests {
             state = round.post;
         }
 
-        for r in 0..PARTIAL_ROUNDS {
-            let round = &mut cols.partial_rounds[r];
+        for (r, round) in cols.partial_rounds.iter_mut().enumerate() {
             replay_partial_sbox(&mut state, round, constants.partial_round_constants()[r]);
             if HALF_FULL_ROUNDS + r == target_round {
                 round.post_sbox += F::ONE;
@@ -650,8 +648,7 @@ mod tests {
             GenericPoseidon2LinearLayersBabyBear::internal_linear_layer(&mut state);
         }
 
-        for r in 0..HALF_FULL_ROUNDS {
-            let round = &mut cols.ending_full_rounds[r];
+        for (r, round) in cols.ending_full_rounds.iter_mut().enumerate() {
             replay_full_round(
                 &mut state,
                 round,

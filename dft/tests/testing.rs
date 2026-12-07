@@ -776,8 +776,8 @@ fn eval_poly_on_subgroup(coeffs: &RowMajorMatrix<F>, log_h: usize) -> Vec<F> {
             // Accumulate p(point) = sum_j c_j * point^j.
             let mut eval = F::ZERO;
             let mut point_pow = F::ONE;
-            for j in 0..h {
-                eval += coeffs.values[j] * point_pow;
+            for &coeff in &coeffs.values[..h] {
+                eval += coeff * point_pow;
                 // Advance to the next power of the evaluation point.
                 point_pow *= point;
             }
