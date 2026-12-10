@@ -43,12 +43,27 @@ pub(crate) const fn to_monty_64_signed<MP: MontyParameters>(x: i64) -> u32 {
 }
 
 /// Convert a u32 out of MONTY form.
-/// There are no constraints on the input.
+/// The input must be in `[0, P)`, which holds for the `value` of every `MontyField31`.
 /// The output will be a u32 in range `[0, P)`.
 #[inline]
 #[must_use]
 pub(crate) const fn from_monty<MP: MontyParameters>(x: u32) -> u32 {
-    monty_reduce::<MP>(x as u64)
+    debug_assert!(x < MP::PRIME);
+
+    // This is `monty_reduce(x)` specialised to inputs below `MONTY`, written so that
+    // no correction step is needed.
+    //
+    // m = -x * P^{-1} mod MONTY, so x + m * P = q * MONTY for an integer q, and
+    // q = x * MONTY^{-1} mod P. As x < P and m < MONTY we have q < P + 1. q = P would
+    // need x = 0 mod P, i.e. x = 0, but then m = 0 and q = 0. So q is in [0, P).
+    //
+    // For x > 0 we have m * P = q * MONTY - x with 0 < x < MONTY, so
+    // q = ceil(m * P / MONTY) = (m * P + MONTY - 1) >> MONTY_BITS.
+    // For x = 0 we have m = 0 and the same expression gives 0.
+    //
+    // m * P + MONTY - 1 < MONTY * P + MONTY <= 2^64, so nothing overflows.
+    let m = x.wrapping_mul(MP::MONTY_MU.wrapping_neg()) & MP::MONTY_MASK;
+    ((m as u64 * MP::PRIME as u64 + MP::MONTY_MASK as u64) >> MP::MONTY_BITS) as u32
 }
 
 /// Add two integers modulo `P = MP::PRIME`.
@@ -282,6 +297,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn from_monty_matches_monty_reduce_edges() {
+        // from_monty is a specialised monty_reduce for inputs in [0, P).
+        // Check it on the boundary values; the proptests below cover the rest.
+        for x in [0, 1, 2, KB_P / 2, KB_P - 2, KB_P - 1] {
+            assert_eq!(from_monty::<KB>(x), monty_reduce::<KB>(x as u64));
+        }
+        for x in [0, 1, 2, BB_P / 2, BB_P - 2, BB_P - 1] {
+            assert_eq!(from_monty::<BB>(x), monty_reduce::<BB>(x as u64));
+        }
+    }
+
     proptest! {
         // ---------------------------------------------------------------
         // to_monty / from_monty roundtrip
@@ -298,6 +325,16 @@ mod tests {
         #[test]
         fn bb_to_from_monty_roundtrip(x in 0..BB_P) {
             prop_assert_eq!(from_monty::<BB>(to_monty::<BB>(x)), x);
+        }
+
+        #[test]
+        fn kb_from_monty_matches_monty_reduce(x in 0..KB_P) {
+            prop_assert_eq!(from_monty::<KB>(x), monty_reduce::<KB>(x as u64));
+        }
+
+        #[test]
+        fn bb_from_monty_matches_monty_reduce(x in 0..BB_P) {
+            prop_assert_eq!(from_monty::<BB>(x), monty_reduce::<BB>(x as u64));
         }
 
         // Reverse direction — decoding then re-encoding:
