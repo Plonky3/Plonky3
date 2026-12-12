@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 from typing import Any, Sequence
@@ -44,10 +45,17 @@ FULL_CI_PATHS = {"Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "rustfmt.tom
 FULL_CI_PREFIXES = (".cargo/", ".github/workflows/", "scripts/")
 
 
+def resolve_command(command: list[str]) -> list[str]:
+    # Windows CreateProcess only tries .exe and can skip an earlier cargo.bat on PATH.
+    if os.name == "nt" and command[0] == "cargo":
+        return [shutil.which("cargo") or "cargo", *command[1:]]
+    return command
+
+
 def cargo_metadata(workspace_root: Path) -> dict[str, Any]:
     command = ["cargo", "metadata", "--no-deps", "--format-version", "1"]
     completed = subprocess.run(
-        command,
+        resolve_command(command),
         cwd=workspace_root,
         stdout=subprocess.PIPE,
         text=True,
@@ -961,7 +969,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not args.dry_run:
             try:
                 completed = subprocess.run(
-                    command,
+                    resolve_command(command),
                     cwd=args.workspace_root,
                     env=environment,
                     check=False,
