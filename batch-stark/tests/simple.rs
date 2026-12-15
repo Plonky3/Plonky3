@@ -1115,14 +1115,14 @@ fn test_degree_bits_too_large_rejected() -> Result<(), Box<dyn std::error::Error
 
     // Verify the error carries the correct diagnostic fields:
     //   - air: Some(0)          — first (and only) AIR instance
-    //   - maximum: TWO_ADICITY  — largest degree supported by the PCS
+    //   - maximum: TWO_ADICITY minus the two FRI blowup bits
     //   - got: BITS             — the tampered value we injected (64)
     match err {
         BatchVerificationError::Verification(VerificationError::InvalidProofShape(
             InvalidProofShapeError::DegreeBitsTooLarge { air, maximum, got },
         )) => {
             assert_eq!(air, Some(0));
-            assert_eq!(maximum, Val::TWO_ADICITY);
+            assert_eq!(maximum, Val::TWO_ADICITY - TESTING_LOG_BLOWUP);
             assert_eq!(got, usize::BITS as usize);
         }
         _ => panic!("unexpected error: {err:?}"),
