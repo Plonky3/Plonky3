@@ -66,8 +66,7 @@ class InternalDiagonalMinpolyPinningTests(unittest.TestCase):
     def test_the_lists_cover_every_default_instance(self):
         """The two lists must classify every instance in DEFAULT_INTERNAL_DIAGONALS once."""
         failing, passing = set(self.KNOWN_FAILING), set(self.KNOWN_PASSING)
-        # A duplicate inside one list would survive the set-based checks below, so
-        # assert each list is duplicate-free first.
+        # A duplicate is a misclassification; the checks below cannot see it.
         self.assertEqual(len(self.KNOWN_FAILING), len(failing))
         self.assertEqual(len(self.KNOWN_PASSING), len(passing))
         self.assertEqual(failing & passing, set())
