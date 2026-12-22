@@ -476,6 +476,12 @@ mod tests {
     const WIDTH: usize = 8;
     const RATE: usize = 4;
 
+    /// A bit count above BabyBear's order bound, which the field-order guard must reject.
+    ///
+    /// 32 whenever `usize` is wider, so that the shift is checked past the width of `u32`.
+    /// With a 32-bit `usize`, `bits < usize::BITS` rejects 32 first, so 31 is used there.
+    const OVERSIZED_BITS: usize = if usize::BITS > 32 { 32 } else { 31 };
+
     type F = BabyBear;
     type PF = Goldilocks;
 
@@ -911,11 +917,11 @@ mod tests {
     #[test]
     #[should_panic = "requested bit count must fit within the field order"]
     fn test_sample_bits_rejects_oversized_request() {
-        // Sampled field is BabyBear, order ~2^30.9, so a 32-bit request must be rejected.
+        // Sampled field is BabyBear, order ~2^30.9, so `OVERSIZED_BITS` must be rejected.
         // The bound is evaluated in u64, so the guard fires in every build profile.
         let mut challenger =
             MultiField32Challenger::<F, PF, _, WIDTH, RATE>::new(MixingPermutation).unwrap();
-        let _ = challenger.sample_bits(32);
+        let _ = challenger.sample_bits(OVERSIZED_BITS);
     }
 
     #[test]
@@ -924,7 +930,7 @@ mod tests {
         // Same guard, reached through the proof-of-work entry point.
         let mut challenger =
             MultiField32Challenger::<F, PF, _, WIDTH, RATE>::new(MixingPermutation).unwrap();
-        let _ = challenger.grind(32);
+        let _ = challenger.grind(OVERSIZED_BITS);
     }
 
     #[test]
