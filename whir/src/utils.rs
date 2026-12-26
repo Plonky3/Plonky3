@@ -36,17 +36,63 @@ use p3_multilinear_util::poly::{PolyMaybePacked, PolyMaybePackedView};
 /// # Edge case
 ///
 /// `coeffs.len() == 0` returns `F::ZERO` (empty sum).
+/// Evaluates `Σ_i coeffs[i] · point^i` using 4-way Estrin-Horner.
+///
+/// Four independent Horner chains step by `point^4` and combine with
+/// `(a0 + a1 · point) + (a2 + a3 · point) · point^2`, breaking the serial
+/// multiplication latency chain while remaining algebraically identical over
+/// any commutative ring.
+#[inline]
+fn eval_horner_estrin4<A, X>(point: X, coeffs: &[A]) -> A
+where
+    A: PrimeCharacteristicRing + Copy + core::ops::Mul<X, Output = A>,
+    X: Field,
+{
+    if coeffs.len() < 8 {
+        return coeffs.iter().copied().horner_acc(A::ZERO, point);
+    }
+
+    let x2 = point.square();
+    let x4 = x2.square();
+
+    let chunks = coeffs.chunks_exact(4);
+    let rem = chunks.remainder();
+    let mut a0 = rem.first().copied().unwrap_or(A::ZERO);
+    let mut a1 = rem.get(1).copied().unwrap_or(A::ZERO);
+    let mut a2 = rem.get(2).copied().unwrap_or(A::ZERO);
+    let mut a3 = A::ZERO;
+
+    let mut iter = chunks.rev();
+    if rem.is_empty() {
+        if let Some(last) = iter.next() {
+            a0 = last[0];
+            a1 = last[1];
+            a2 = last[2];
+            a3 = last[3];
+        }
+    }
+
+    for chunk in iter {
+        a0 = a0 * x4 + chunk[0];
+        a1 = a1 * x4 + chunk[1];
+        a2 = a2 * x4 + chunk[2];
+        a3 = a3 * x4 + chunk[3];
+    }
+
+    (a0 + a1 * point) + (a2 + a3 * point) * x2
+}
+
 #[inline]
 pub(crate) fn eval_ze_star_n<F, EF>(point: F, coeffs: &[EF]) -> EF
 where
     F: Field,
     EF: ExtensionField<F>,
 {
-    // c_0 + ρ·(c_1 + ρ·(... + ρ·c_{n-1})) with n-1 multiplications.
+    // c_0 + ρ·(c_1 + ρ·(... + ρ·c_{n-1})) via 4-way Estrin-Horner.
     //
     // Mixed accumulator: extension coefficients fold against a base point,
-    // so each step costs one cheap EF x F multiplication.
-    coeffs.iter().copied().horner_acc(EF::ZERO, point)
+    // so each step costs one cheap EF x F multiplication across four independent chains.
+    eval_horner_estrin4(point, coeffs)
 }
 
 /// Chunk-parallel form of [`eval_ze_star_n`].
@@ -110,10 +156,7 @@ where
                 .par_chunks(packed_chunk_len)
                 .enumerate()
                 .map(|(chunk_idx, chunk)| {
-                    chunk
-                        .iter()
-                        .copied()
-                        .horner_acc(EF::ExtensionPacking::ZERO, stride)
+                    eval_horner_estrin4(stride, chunk)
                         * stride.exp_u64((chunk_idx * packed_chunk_len) as u64)
                 })
                 .sum();
@@ -363,6 +406,22 @@ mod tests {
         let msg = [F::from_u64(3), F::from_u64(5), F::from_u64(7)];
         // 3 + 5 + 7 = 15.
         assert_eq!(eval_ze_star_n(F::ONE, &msg), F::from_u64(15));
+    }
+
+    #[test]
+    fn ze_star_n_estrin4_matches_horner_across_lengths() {
+        let mut rng = SmallRng::seed_from_u64(0x1234_5678);
+        for len in (0..=32).chain([63, 64, 65, 255, 256, 257, 1025]) {
+            let coeffs: Vec<EF> = (0..len).map(|_| rng.random()).collect();
+            for point in [KoalaBear::ZERO, KoalaBear::ONE, rng.random()] {
+                let expected = coeffs.iter().copied().horner_acc(EF::ZERO, point);
+                assert_eq!(eval_ze_star_n(point, &coeffs), expected, "base len={len}");
+            }
+            for point in [EF::ZERO, EF::ONE, rng.random()] {
+                let expected = coeffs.iter().copied().horner_acc(EF::ZERO, point);
+                assert_eq!(eval_ze_star_n(point, &coeffs), expected, "ext len={len}");
+            }
+        }
     }
 
     #[test]
