@@ -5,6 +5,7 @@ use core::iter::{Product, Sum};
 use core::mem::transmute;
 use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
+use p3_field::extension::{binomial_square, quintic_square};
 use p3_field::interleave::{interleave_u32, interleave_u64, interleave_u128};
 use p3_field::op_assign_macros::{
     impl_add_assign, impl_add_base_field, impl_div_methods, impl_mul_base_field, impl_mul_methods,
@@ -1607,6 +1608,106 @@ pub(crate) fn octic_mul_packed<FP, const WIDTH: usize>(
     let dot = PackedMontyField31AVX2::dot_product(&lhs, &rhs).0;
 
     res[..].copy_from_slice(&dot);
+}
+
+/// Squaring in a quartic binomial extension field.
+#[inline]
+pub(crate) fn quartic_square_packed<FP, const WIDTH: usize>(
+    a: &[MontyField31<FP>; WIDTH],
+    res: &mut [MontyField31<FP>; WIDTH],
+) where
+    FP: FieldParameters + BinomialExtensionData<WIDTH>,
+{
+    assert_eq!(WIDTH, 4);
+
+    let w_a2 = FP::mul_w(a[2]);
+    let w_a3 = FP::mul_w(a[3]);
+
+    // c0 = a0*a0 + a2*(w*a2) + (2*a1)*(w*a3)
+    // c1 = (2*a0)*a1 + (2*a2)*(w*a3)
+    // c2 = a1*a1 + a3*(w*a3) + (2*a0)*a2
+    // c3 = (2*a0)*a3 + (2*a1)*a2
+    unsafe {
+        let a128 = x86_64::_mm_loadu_si128(a.as_ptr().cast());
+        let p128 = x86_64::_mm256_castsi256_si128(FP::PACKED_P);
+        let a_sum = x86_64::_mm_add_epi32(a128, a128);
+        let a_dbl128 = x86_64::_mm_min_epu32(a_sum, x86_64::_mm_sub_epi32(a_sum, p128));
+        let t_lhs =
+            x86_64::_mm256_inserti128_si256::<1>(x86_64::_mm256_castsi128_si256(a128), a_dbl128);
+
+        let wa128 = x86_64::_mm_setr_epi32(w_a2.value as i32, w_a3.value as i32, 0, 0);
+        let t_rhs =
+            x86_64::_mm256_inserti128_si256::<1>(x86_64::_mm256_castsi128_si256(a128), wa128);
+
+        let idx_l0: __m256i = transmute([0u32, 0, 4, 0, 1, 0, 4, 0]);
+        let idx_r0: __m256i = transmute([0u32, 0, 1, 0, 1, 0, 3, 0]);
+        let idx_l1: __m256i = transmute([2u32, 0, 6, 0, 3, 0, 5, 0]);
+        let idx_r1: __m256i = transmute([4u32, 0, 5, 0, 5, 0, 2, 0]);
+        let idx_l2: __m256i = transmute([5u32, 0, 0, 0, 4, 0, 0, 0]);
+        let idx_r2: __m256i = transmute([5u32, 0, 6, 0, 2, 0, 6, 0]);
+        let pack_odd: __m256i = transmute([1u32, 3, 5, 7, 0, 0, 0, 0]);
+
+        let m0 = x86_64::_mm256_mul_epu32(
+            x86_64::_mm256_permutevar8x32_epi32(t_lhs, idx_l0),
+            x86_64::_mm256_permutevar8x32_epi32(t_rhs, idx_r0),
+        );
+        let m1 = x86_64::_mm256_mul_epu32(
+            x86_64::_mm256_permutevar8x32_epi32(t_lhs, idx_l1),
+            x86_64::_mm256_permutevar8x32_epi32(t_rhs, idx_r1),
+        );
+        let m2 = x86_64::_mm256_mul_epu32(
+            x86_64::_mm256_permutevar8x32_epi32(t_lhs, idx_l2),
+            x86_64::_mm256_permutevar8x32_epi32(t_rhs, idx_r2),
+        );
+
+        // Each lane sums at most 3 products: `<= 3*(P - 1)^2 < 2 * 2^32 * P < 2^64`.
+        let dot = x86_64::_mm256_add_epi64(x86_64::_mm256_add_epi64(m0, m1), m2);
+
+        let dot_sub = x86_64::_mm256_sub_epi32(dot, FP::PACKED_P);
+        let dot_prime = x86_64::_mm256_min_epu32(dot, dot_sub);
+
+        let q = x86_64::_mm256_mul_epu32(dot, FP::PACKED_MU);
+        let q_p = x86_64::_mm256_mul_epu32(q, FP::PACKED_P);
+
+        let t = x86_64::_mm256_sub_epi32(dot_prime, q_p);
+        let red = red_signed_to_canonical::<FP>(t);
+        let packed = x86_64::_mm256_permutevar8x32_epi32(red, pack_odd);
+        x86_64::_mm_storeu_si128(
+            res.as_mut_ptr().cast(),
+            x86_64::_mm256_castsi256_si128(packed),
+        );
+    }
+}
+
+/// Squaring in a quintic binomial extension field.
+#[inline]
+pub(crate) fn quintic_square_packed<FP, const WIDTH: usize>(
+    a: &[MontyField31<FP>; WIDTH],
+    res: &mut [MontyField31<FP>; WIDTH],
+) where
+    FP: FieldParameters + BinomialExtensionData<WIDTH>,
+{
+    binomial_square(a, res, FP::W);
+}
+
+/// Squaring in an octic binomial extension field.
+#[inline]
+pub(crate) fn octic_square_packed<FP, const WIDTH: usize>(
+    a: &[MontyField31<FP>; WIDTH],
+    res: &mut [MontyField31<FP>; WIDTH],
+) where
+    FP: FieldParameters + BinomialExtensionData<WIDTH>,
+{
+    binomial_square(a, res, FP::W);
+}
+
+/// Squaring in the quintic trinomial extension field (`X^5 + X^2 - 1`).
+#[inline]
+pub(crate) fn quintic_square_packed_trinomial<FP: FieldParameters>(
+    a: &[MontyField31<FP>; 5],
+    res: &mut [MontyField31<FP>; 5],
+) {
+    quintic_square(a, res);
 }
 
 /// Multiplication by a base field element in a binomial extension field.
