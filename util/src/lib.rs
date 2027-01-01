@@ -1286,7 +1286,8 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_log2_strict_usize_nonpower_2() {
-        let _ = log2_strict_usize(0x78c341c65ae6d262);
+        // On a 32-bit target the cast keeps the low 32 bits, 0x5ae6d262, still not a power of two.
+        let _ = log2_strict_usize(0x78c341c65ae6d262_u64 as usize);
     }
 
     #[test]
@@ -1343,6 +1344,8 @@ mod tests {
     proptest! {
         #[test]
         fn test_log3_strict_roundtrip(k in 0u32..25u32) {
+            // 3^21 does not fit in a 32-bit `usize`.
+            prop_assume!(3usize.checked_pow(k).is_some());
             // Roundtrip: 3^k -> log3_strict_usize -> k
             let n = 3usize.pow(k);
             assert_eq!(log3_strict_usize(n), k as usize);

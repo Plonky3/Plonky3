@@ -570,6 +570,12 @@ mod tests {
 
     type Inner = HashChallenger<u8, ByteCountHasher, 32>;
 
+    /// A bit count above BabyBear's order bound, which the field-order guard must reject.
+    ///
+    /// 32 whenever `usize` is wider, so that the shift is checked past the width of `u32`.
+    /// With a 32-bit `usize`, `bits < usize::BITS` rejects 32 first, so 31 is used there.
+    const OVERSIZED_BITS: usize = if usize::BITS > 32 { 32 } else { 31 };
+
     /// Size of the transcript left pending before a grind in the rehash tests.
     const PENDING_LEN: usize = 1 << 12;
 
@@ -681,12 +687,12 @@ mod tests {
     #[test]
     #[should_panic = "requested bit count must fit within the field order"]
     fn test_serializing_challenger32_sample_bits_rejects_oversized_request() {
-        // BabyBear order is ~2^30.9, so a 32-bit request must be rejected.
+        // BabyBear order is ~2^30.9, so `OVERSIZED_BITS` must be rejected.
         // The bound is evaluated in u64, so the guard fires in every build profile.
         type F = BabyBear;
         let inner = Inner::new(vec![0, 1, 2, 3], ByteCountHasher);
         let mut challenger = SerializingChallenger32::<F, Inner>::new(inner);
-        let _ = challenger.sample_bits(32);
+        let _ = challenger.sample_bits(OVERSIZED_BITS);
     }
 
     #[test]
@@ -696,7 +702,7 @@ mod tests {
         type F = BabyBear;
         let inner = Inner::new(vec![0, 1, 2, 3], ByteCountHasher);
         let mut challenger = SerializingChallenger32::<F, Inner>::new(inner);
-        let _ = challenger.grind(32);
+        let _ = challenger.grind(OVERSIZED_BITS);
     }
 
     /// A byte challenger that keeps the default search, one clone per candidate.
