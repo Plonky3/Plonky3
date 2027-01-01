@@ -192,11 +192,11 @@ fn eval_initial_state<AB: AirBuilder>(
     e_packed: &[[AB::Expr; U32_LIMBS]; 4],
 ) {
     // Words H_0..H_3 live in the reversed prefix of the `a` chain.
-    for i in 0..4 {
+    for (i, h_in) in local.h_in[..4].iter().enumerate() {
         // The chain stores (d, c, b, a) at indices (0, 1, 2, 3), so invert.
         let chain_idx = 3 - i;
         builder.assert_zeros(core::array::from_fn::<_, U32_LIMBS, _>(|j| {
-            local.h_in[i][j].into() - a_packed[chain_idx][j].dup()
+            h_in[j].into() - a_packed[chain_idx][j].dup()
         }));
     }
     // Words H_4..H_7 live in the reversed prefix of the `e` chain.

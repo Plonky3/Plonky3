@@ -106,14 +106,14 @@ mod tests {
             coeffs[k] = BinaryField8::ONE;
             let evals = ntt.ntt_batch(RowMajorMatrix::new_col(coeffs));
 
-            for m in 0..1 << LOG_N {
+            for (m, &eval) in evals.values[..1 << LOG_N].iter().enumerate() {
                 // X_k(x) = prod_j W_j(x)^(bit j of k), with each W_j normalised to one at v_j.
                 let x = domain_point::<BinaryField8>(m);
                 let expected = (0..LOG_N)
                     .filter(|j| k >> j & 1 == 1)
                     .map(|j| subspace_polynomial::<BinaryField8>(j, x))
                     .product::<BinaryField8>();
-                assert_eq!(evals.values[m], expected, "k={k} m={m}");
+                assert_eq!(eval, expected, "k={k} m={m}");
             }
         }
     }

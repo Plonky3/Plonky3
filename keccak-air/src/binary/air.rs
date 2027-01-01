@@ -196,7 +196,7 @@ impl<AB: AirBuilder> Air<AB> for KeccakBinaryAir {
         // The round constant bit is the sum of the flags of the rounds whose constant has it set,
         // which is also 0 on an output row.
         let not_output = AB::Expr::ONE + output_flag;
-        for y in 0..5 {
+        for (y, next_row) in next.a.iter().enumerate() {
             // Rho and pi are a permutation, so materialize only the row chi consumes now.
             let b_row: [[AB::Expr; 64]; 5] = array::from_fn(|x| {
                 let (source_y, source_x, rot) = rho_pi_source(x, y);
@@ -210,7 +210,7 @@ impl<AB: AirBuilder> Air<AB> for KeccakBinaryAir {
                     let chi = b_row[x][z].clone()
                         + (AB::Expr::ONE + b_row[(x + 1) % 5][z].clone())
                             * b_row[(x + 2) % 5][z].clone();
-                    chi + next.a[y][x][z]
+                    chi + next_row[x][z]
                 });
                 if x == 0 && y == 0 {
                     builder.assert_zeros::<64, _>(array::from_fn(|z| {
