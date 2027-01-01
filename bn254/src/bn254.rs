@@ -434,7 +434,8 @@ impl QuotientMap<i128> for Bn254 {
         if int >= 0 {
             Self::from_int(int as u128)
         } else {
-            -Self::from_int((-int) as u128)
+            // `unsigned_abs` gives the magnitude without overflowing on `i128::MIN`.
+            -Self::from_int(int.unsigned_abs())
         }
     }
 
@@ -628,6 +629,14 @@ mod tests {
         let f_r_minus_2 = F::NEG_ONE + F::NEG_ONE;
 
         test_field_json_serialization(&[f_100, f_1, f_2, f_r_minus_1, f_r_minus_2]);
+    }
+
+    #[test]
+    fn test_from_int_i128_min() {
+        // `-i128::MIN` is not representable, so the conversion must not negate the input.
+        let min = F::from_int(i128::MIN);
+        assert_eq!(min, -F::from_int(1u128 << 127));
+        assert_eq!(min, F::from_int(i128::MIN + 1) - F::ONE);
     }
 
     #[test]
