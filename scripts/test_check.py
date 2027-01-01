@@ -194,7 +194,8 @@ class CheckCliTests(unittest.TestCase):
             )
             fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
             (bin_dir / "cargo.bat").write_text(
-                '@echo|set /p="%RUSTDOCFLAGS%">"%CHECK_CAPTURE%"\r\n', encoding="utf-8"
+                '@echo|set /p="%RUSTDOCFLAGS%">"%CHECK_CAPTURE%"\r\n@exit /b 0\r\n',
+                encoding="utf-8",
             )
             env = os.environ.copy()
             env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
