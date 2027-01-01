@@ -765,17 +765,19 @@ def attach_leading_minus_values(argv: Sequence[str]) -> list[str]:
 
     Rewriting the pair into the equals form lets both spellings work, so a leg that turns a
     feature off is not a special case for the caller to remember.
+    Leave long options, the `--` separator, and `-h` for argparse to handle.
     """
     joined = []
     argv = list(argv)
     index = 0
     while index < len(argv):
         argument = argv[index]
-        takes_value = argument == "--target-feature" and index + 1 < len(argv)
-        if takes_value and argv[index + 1].startswith("-"):
-            joined.append(f"{argument}={argv[index + 1]}")
-            index += 2
-            continue
+        if argument == "--target-feature" and index + 1 < len(argv):
+            value = argv[index + 1]
+            if value.startswith("-") and not value.startswith("--") and value != "-h":
+                joined.append(f"{argument}={value}")
+                index += 2
+                continue
         joined.append(argument)
         index += 1
     return joined
