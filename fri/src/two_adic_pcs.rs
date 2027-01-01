@@ -1032,7 +1032,8 @@ where
     const ZK: bool = false;
 
     fn log_max_trace_height(&self) -> usize {
-        Val::TWO_ADICITY
+        // The committed LDE must still fit in a subgroup of the base field.
+        Val::TWO_ADICITY.saturating_sub(self.fri.log_blowup)
     }
 
     fn log_min_trace_height(&self) -> usize {

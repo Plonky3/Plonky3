@@ -129,6 +129,7 @@ type Dft = Radix2DitParallel<Val>;
 type Pcs = TwoAdicFriPcs<Val, Dft, ValMmcs, ChallengeMmcs>;
 type MyConfig = StarkConfig<Pcs, Challenge, Challenger>;
 
+const TWO_ADIC_LOG_BLOWUP: usize = 2;
 const TWO_ADIC_FIXTURE: &str = "tests/fixtures/uni_stark_two_adic_v0_8_0.postcard";
 const CIRCLE_FIXTURE: &str = "tests/fixtures/uni_stark_circle_v0_8_0.postcard";
 
@@ -141,7 +142,7 @@ fn make_two_adic_config(log_final_poly_len: usize) -> MyConfig {
     let challenge_mmcs = ChallengeMmcs::new(val_mmcs.clone());
     let dft = Dft::default();
     let fri_params = FriParameters {
-        log_blowup: 2,
+        log_blowup: TWO_ADIC_LOG_BLOWUP,
         log_final_poly_len,
         max_log_arity: 1,
         num_queries: 2,
@@ -522,32 +523,23 @@ fn test_degree_bits_too_large_rejected() {
     // Produce a legitimate proof, then tamper with the degree_bits field.
     let mut proof = prove(&config, &FibonacciAir {}, trace, &pis).unwrap();
 
-    // Mutation: set degree_bits to exactly the bit width of usize, the
-    // smallest value that overflows:
+    // Invariant: the low-degree extension must fit in the field too.
     //
-    //     degree_bits = 64  (on 64-bit)
-    //     1_usize << 64  →  shift overflow  →  must be caught
-    proof.degree_bits = usize::BITS as usize;
-
-    // Verification must fail deterministically, not panic.
-    let err = verify(&config, &FibonacciAir {}, &proof, &pis)
-        .expect_err("verification should reject oversized degree_bits");
-
-    // Verify the error carries the correct diagnostic fields.
-    // Unlike batch-stark, uni-stark has a single AIR so `air` is None.
-    //
-    //   - air: None              — uni-stark doesn't index by AIR
-    //   - maximum: TWO_ADICITY   — largest degree supported by the PCS
-    //   - got: BITS              — the tampered value we injected (64)
-    match err {
-        p3_uni_stark::VerificationError::InvalidProofShape(
-            InvalidProofShapeError::DegreeBitsTooLarge { air, maximum, got },
-        ) => {
-            assert_eq!(air, None);
-            assert_eq!(maximum, BabyBear::TWO_ADICITY);
-            assert_eq!(got, usize::BITS as usize);
-        }
-        _ => panic!("unexpected error: {err:?}"),
+    // Fixture state: BabyBear has 27 two-adic bits and the blowup uses two.
+    // A claim of 26 bits fits the field, but its 28-bit extension does not.
+    let maximum = BabyBear::TWO_ADICITY - TWO_ADIC_LOG_BLOWUP;
+    for claimed_bits in [maximum + 1, usize::try_from(usize::BITS).unwrap()] {
+        proof.degree_bits = claimed_bits;
+        assert!(matches!(
+            verify(&config, &FibonacciAir {}, &proof, &pis),
+            Err(p3_uni_stark::VerificationError::InvalidProofShape(
+                InvalidProofShapeError::DegreeBitsTooLarge {
+                    air: None,
+                    maximum: bound,
+                    got,
+                },
+            )) if bound == maximum && got == claimed_bits
+        ));
     }
 }
 
