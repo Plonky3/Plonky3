@@ -142,10 +142,6 @@ impl<F: Field> Lookups<F> {
     /// # Errors
     ///
     /// The same as building from raw interactions.
-    ///
-    /// # Panics
-    ///
-    /// The same as building from raw interactions.
     pub fn from_air<EF, A>(air: &A) -> Result<Self, LookupError>
     where
         EF: ExtensionField<F>,
@@ -160,10 +156,6 @@ impl<F: Field> Lookups<F> {
     /// Extract lookups from a builder that already evaluated one AIR.
     ///
     /// # Errors
-    ///
-    /// The same as building from raw interactions.
-    ///
-    /// # Panics
     ///
     /// The same as building from raw interactions.
     pub fn from_builder<EF>(
@@ -187,10 +179,7 @@ impl<F: Field> Lookups<F> {
     /// # Errors
     ///
     /// Returns an error if two tuples of one local or exclusive interaction differ in width.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a local interaction's total count weight exceeds `u32::MAX`.
+    /// Also rejects a local interaction whose total count weight exceeds `u32::MAX`.
     pub fn from_interactions(
         global: &[SymbolicInteraction<F>],
         local: &[SymbolicLocalInteraction<F>],
@@ -204,7 +193,7 @@ impl<F: Field> Lookups<F> {
             let mut multiplicities = Vec::with_capacity(i.tuples.len());
             // Each tuple carries its own declared weight; the table (provided)
             // side uses `Count::provided`, so only query-side weight adds up here.
-            let count_weight = i.tuples.iter().fold(0u32, |acc, (fields, count)| {
+            let count_weight = i.tuples.iter().try_fold(0u32, |acc, (fields, count)| {
                 let (expr, weight) = count.clone().into_parts();
                 elements.push(fields.clone());
                 multiplicities.push(expr);
@@ -212,8 +201,8 @@ impl<F: Field> Lookups<F> {
                 //
                 // A clamped bound is below the true per-row weight, so the height check would pass.
                 acc.checked_add(weight)
-                    .expect("count_weight overflow: local lookup weight exceeds u32::MAX")
-            });
+                    .ok_or(LookupError::CountWeightOverflow { column: col })
+            })?;
             lookups.push(Lookup {
                 kind: Kind::Local,
                 elements,
@@ -309,6 +298,7 @@ impl<F: Field> Lookups<F> {
     /// - All folded interactions sit on one bus.
     /// - So they share one challenge pair, and the per-row sum is well defined.
     /// - A folded column never exceeds the fraction-pin degree `max_degree`.
+    /// - Its combined count weight must also fit in a `u32`.
     /// - Local lookups are grouped by their author already, so they pass through.
     ///
     /// # Soundness
@@ -385,7 +375,7 @@ impl<F: Field> Lookups<F> {
         }
 
         // Fill columns greedily within each bus.
-        // Seal a column when the next interaction would exceed the degree budget.
+        // Seal a column when the next interaction would exceed its degree or weight limit.
         for (_name, members) in buses {
             let mut current: Option<Lookup<F>> = None;
             for member in members {
@@ -399,13 +389,12 @@ impl<F: Field> Lookups<F> {
                         cur.multiplicities
                             .extend(member.multiplicities.iter().cloned());
 
-                        if constraint_degree(&cur) <= max_degree {
-                            // Within budget: keep the merge.
-                            // Each tuple holds its own per-row query bound, so the bounds add.
-                            cur.count_weight = cur
-                                .count_weight
-                                .checked_add(member.count_weight)
-                                .expect("count_weight overflow: aggregate lookup weight exceeds u32::MAX");
+                        // A merged weight must be exact. If it does not fit,
+                        // seal the current column just as for excess degree.
+                        if let Some(weight) = cur.count_weight.checked_add(member.count_weight)
+                            && constraint_degree(&cur) <= max_degree
+                        {
+                            cur.count_weight = weight;
                             current = Some(cur);
                         } else {
                             // Over budget: undo the trial, seal the column, start a new one.
@@ -610,6 +599,12 @@ pub struct LookupTerminal<F>(pub F);
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum LookupError {
+    /// One local declaration exceeds the representable per-row count bound.
+    #[error("lookup weight overflow in column {column}")]
+    CountWeightOverflow {
+        /// Index of the local lookup.
+        column: usize,
+    },
     /// Two tuples on one bus declare different payload widths.
     ///
     /// - Payload elements are folded under successive powers of one challenge.
@@ -962,6 +957,27 @@ mod tests {
         assert_eq!(packed.len(), 2);
         assert_eq!(packed[0].elements.len(), 2);
         assert_eq!(packed[1].elements.len(), 2);
+        assert_contiguous_columns(&packed);
+    }
+
+    #[test]
+    fn pack_seals_a_column_before_its_weight_overflows() {
+        // Invariant: packing keeps every tuple and the exact per-row count bound.
+        //
+        // Fixture state: degree four admits all three tuples on one bus.
+        // The first two fill a u32 exactly, so the third must start a new column.
+        let global = [u32::MAX - 1, 1, 1].map(|weight| global_payload("a", weight));
+        let unpacked = Lookups::from_interactions(&global, &[], &[]).unwrap();
+        let packed = unpacked.pack_same_bus(&LogUpGadget, 4);
+
+        assert_eq!(packed.len(), 2);
+        assert_eq!(packed[0].count_weight, u32::MAX);
+        assert_eq!(packed[0].elements.len(), 2);
+        assert_eq!(packed[0].multiplicities.len(), 2);
+        assert_eq!(packed[1].count_weight, 1);
+        assert_eq!(packed[1].elements.len(), 1);
+        assert_eq!(packed[1].multiplicities.len(), 1);
+        assert_eq!(packed.total_count_weight(), u64::from(u32::MAX) + 1);
         assert_contiguous_columns(&packed);
     }
 
