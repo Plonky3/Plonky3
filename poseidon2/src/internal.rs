@@ -26,6 +26,14 @@
 // diag_mat  = diagonal_matrix(field, vector);
 // for i in range(1, 2 * length + 1)
 //      assert ((const_mat + diag_mat)^i).characteristic_polynomial().is_irreducible()
+//
+// This condition is sufficient, not necessary. Four of the twelve default instances do not
+// meet it: babybear 24 and 32, koalabear 32, and mersenne31 32, for which the characteristic
+// polynomial of M is already reducible. Their diagonals are kept as shipped, so for those
+// instances this sufficient condition cannot be invoked, and a no-subspace-trail argument has
+// to rest on the trail analysis in the reference paper instead. The executable form of the
+// check is `check_minpoly_condition` in `poseidon2/generate_constants.py`, and
+// `poseidon2/test_generate_constants.py` pins which defaults pass and which do not.
 
 use alloc::vec::Vec;
 
