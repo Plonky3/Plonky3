@@ -4,7 +4,7 @@
 
 use alloc::vec::Vec;
 use core::arch::asm;
-use core::arch::x86_64::{self, __m256i, __m512i, __mmask8, __mmask16};
+use core::arch::x86_64::{self, __m128i, __m256i, __m512i, __mmask8, __mmask16};
 use core::array;
 use core::hint::unreachable_unchecked;
 use core::iter::{Product, Sum};
@@ -84,20 +84,6 @@ impl<PMP: PackedMontyParameters> PackedMontyField31AVX512<PMP> {
     #[inline]
     const fn broadcast(value: MontyField31<PMP>) -> Self {
         Self([value; WIDTH])
-    }
-
-    /// Copy values from `arr` into the packed vector padding by zeros if necessary.
-    #[inline]
-    fn from_monty_array<const N: usize>(arr: [MontyField31<PMP>; N]) -> Self
-    where
-        PMP: FieldParameters,
-    {
-        const {
-            assert!(N <= WIDTH);
-        }
-        let mut out = Self::ZERO;
-        out.0[..N].copy_from_slice(&arr);
-        out
     }
 }
 
@@ -597,33 +583,9 @@ fn mul<MPAVX512: MontyParametersAVX512>(lhs: __m512i, rhs: __m512i) -> __m512i {
 #[inline]
 #[must_use]
 fn mul_256<MPAVX512: MontyParametersAVX512>(lhs: __m256i, rhs: i32) -> __m256i {
-    // We want this to compile to:
-    //      vmovshdup  lhs_odd, lhs
-    //      vpbroadcastd  rhs, rhs
-    //      vpmuludq   prod_evn, lhs, rhs
-    //      vpmuludq   prod_hi, lhs_odd, rhs_odd
-    //      vpmuludq   q_evn, prod_evn, MU
-    //      vpmuludq   q_odd, prod_hi, MU
-    //      vmovshdup  prod_hi{EVENS}, prod_evn
-    //      vpmuludq   q_p_evn, q_evn, P
-    //      vpmuludq   q_p_hi, q_odd, P
-    //      vmovshdup  q_p_hi{EVENS}, q_p_evn
-    //      vpcmpltud  underflow, prod_hi, q_p_hi
-    //      vpsubd     res, prod_hi, q_p_hi
-    //      vpaddd     res{underflow}, res, P
-    // throughput: 6.5 cyc/vec (2.46 els/cyc)
-    // latency: 21 cyc
     unsafe {
-        // `vpmuludq` only reads the even doublewords, so when we pass `lhs` directly we
-        // get the four products at even positions.
         let lhs_evn = lhs;
         let rhs = x86_64::_mm256_set1_epi32(rhs);
-
-        // Copy the odd doublewords into even positions to compute the four products at odd
-        // positions.
-        // NB: The odd doublewords are ignored by `vpmuludq`, so we have a lot of choices for how to
-        // do this; `vmovshdup` is nice because it runs on a memory port if the operand is in
-        // memory, thus improving our throughput.
         let lhs_odd = movehdup_epi32_256(lhs);
 
         let prod_evn = x86_64::_mm256_mul_epu32(lhs_evn, rhs);
@@ -633,30 +595,136 @@ fn mul_256<MPAVX512: MontyParametersAVX512>(lhs: __m256i, rhs: i32) -> __m256i {
         let q_evn = confuse_compiler_256(x86_64::_mm256_mul_epu32(prod_evn, mu_256));
         let q_odd = confuse_compiler_256(x86_64::_mm256_mul_epu32(prod_odd, mu_256));
 
-        // Get all the high halves as one vector: this is `(lhs * rhs) >> 32`.
-        // NB: `vpermt2d` may feel like a more intuitive choice here, but it has much higher
-        // latency.
         let prod_hi = mask_movehdup_epi32_256(prod_odd, EVENS_8, prod_evn);
 
-        // Normally we'd want to mask to perform % 2**32, but the instruction below only reads the
-        // low 32 bits anyway.
         let p_256 = x86_64::_mm512_castsi512_si256(MPAVX512::PACKED_P);
         let q_p_evn = x86_64::_mm256_mul_epu32(q_evn, p_256);
         let q_p_odd = x86_64::_mm256_mul_epu32(q_odd, p_256);
 
-        // We can ignore all the low halves of `q_p` as they cancel out. Get all the high halves as
-        // one vector.
         let q_p_hi = mask_movehdup_epi32_256(q_p_odd, EVENS_8, q_p_evn);
 
-        // Subtraction `prod_hi - q_p_hi` modulo `P`.
-        // NB: Normally we'd `vpaddd P` and take the `vpminud`, but `vpminud` runs on port 0, which
-        // is already under a lot of pressure performing multiplications. To relieve this pressure,
-        // we check for underflow to generate a mask, and then conditionally add `P`. The underflow
-        // check runs on port 5, increasing our throughput, although it does cost us an additional
-        // cycle of latency.
         let underflow = x86_64::_mm256_cmplt_epu32_mask(prod_hi, q_p_hi);
         let t = x86_64::_mm256_sub_epi32(prod_hi, q_p_hi);
         x86_64::_mm256_mask_add_epi32(t, underflow, t, p_256)
+    }
+}
+
+/// Montgomery-reduce eight 64-bit accumulators in `[0, 2 * 2^32 * P)` to canonical
+/// field elements in `[0, P)`, placed in the odd 32-bit lanes `[1, 3, ..., 15]`.
+///
+/// The even 32-bit lanes of the returned vector are unspecified.
+/// Uses pure AVX-512F instructions (no AVX-512VL dependency).
+#[inline(always)]
+#[must_use]
+fn monty_red_64_to_odd32<MPAVX512: MontyParametersAVX512>(dot: __m512i) -> __m512i {
+    unsafe {
+        let q = confuse_compiler(x86_64::_mm512_mul_epu32(dot, MPAVX512::PACKED_MU));
+        let q_p = x86_64::_mm512_mul_epu32(q, MPAVX512::PACKED_P);
+
+        // Reduce odd 32-bit lanes (`dot >> 32` in `[0, 2P)`) to `[0, P)`.
+        let dot_sub = x86_64::_mm512_sub_epi32(dot, MPAVX512::PACKED_P);
+        let dot_prime = x86_64::_mm512_min_epu32(dot, dot_sub);
+
+        // Exact division `(dot' - q*P) / 2^32 == dot'_hi - q_p_hi` holds with no borrow from
+        // the low 32 bits because `q*P ≡ dot_lo (mod 2^32)`.
+        let t = x86_64::_mm512_sub_epi32(dot_prime, q_p);
+        let corr = x86_64::_mm512_add_epi32(t, MPAVX512::PACKED_P);
+        x86_64::_mm512_min_epu32(t, corr)
+    }
+}
+
+/// Montgomery-reduce four 64-bit accumulators in `[0, 2 * 2^32 * P)` to canonical
+/// field elements in `[0, P)`, placed in the odd 32-bit lanes `[1, 3, 5, 7]`.
+///
+/// Uses pure AVX2 instructions (no AVX-512VL dependency).
+#[inline(always)]
+#[must_use]
+fn monty_red_64_to_odd32_256<MPAVX512: MontyParametersAVX512>(dot: __m256i) -> __m256i {
+    unsafe {
+        let mu = x86_64::_mm512_castsi512_si256(MPAVX512::PACKED_MU);
+        let p = x86_64::_mm512_castsi512_si256(MPAVX512::PACKED_P);
+        let q = confuse_compiler_256(x86_64::_mm256_mul_epu32(dot, mu));
+        let q_p = x86_64::_mm256_mul_epu32(q, p);
+
+        let dot_sub = x86_64::_mm256_sub_epi32(dot, p);
+        let dot_prime = x86_64::_mm256_min_epu32(dot, dot_sub);
+
+        let t = x86_64::_mm256_sub_epi32(dot_prime, q_p);
+        let corr = x86_64::_mm256_add_epi32(t, p);
+        x86_64::_mm256_min_epu32(t, corr)
+    }
+}
+
+/// Fold `2^32 * P` out of eight 64-bit accumulators in `[0, 2 * 2^32 * P)`, returning
+/// values in `[0, 2^32 * P)` with low 32 bits unchanged (2-cycle latency via `vpminuq`).
+#[inline(always)]
+#[must_use]
+fn fold_wide_min<MPAVX512: MontyParametersAVX512>(acc: __m512i) -> __m512i {
+    unsafe {
+        let shifted_p = x86_64::_mm512_slli_epi64::<32>(MPAVX512::PACKED_P);
+        let sub = x86_64::_mm512_sub_epi64(acc, shifted_p);
+        x86_64::_mm512_min_epu64(acc, sub)
+    }
+}
+
+/// Load 4 `MontyField31` elements into a 128-bit vector with no scalar-to-vector stack traffic.
+#[inline(always)]
+unsafe fn load_4_epi32<FP: FieldParameters>(a: &[MontyField31<FP>]) -> __m128i {
+    debug_assert!(a.len() >= 4);
+    unsafe { x86_64::_mm_loadu_si128(a.as_ptr().cast()) }
+}
+
+/// Store 4 `u32` lanes from a 128-bit vector directly into `res`.
+#[inline(always)]
+unsafe fn store_4_epi32<FP: FieldParameters>(v: __m128i, res: &mut [MontyField31<FP>]) {
+    debug_assert!(res.len() >= 4);
+    unsafe { x86_64::_mm_storeu_si128(res.as_mut_ptr().cast(), v) };
+}
+
+/// Load 5 `MontyField31` elements into lanes `0..5` of a zero-extended 512-bit vector
+/// without scalar-to-vector store-to-load forwarding stalls.
+#[inline(always)]
+unsafe fn load_5_epi32<FP: FieldParameters>(a: &[MontyField31<FP>]) -> __m512i {
+    debug_assert!(a.len() >= 5);
+    unsafe {
+        let lo = x86_64::_mm_loadu_si128(a.as_ptr().cast());
+        let hi = x86_64::_mm_cvtsi32_si128(a[4].value as i32);
+        let v256 = x86_64::_mm256_inserti128_si256::<1>(x86_64::_mm256_castsi128_si256(lo), hi);
+        x86_64::_mm512_zextsi256_si512(v256)
+    }
+}
+
+/// Store the low 5 `u32` lanes of a 512-bit vector into `res` without stack round-trips.
+#[inline(always)]
+unsafe fn store_5_epi32<FP: FieldParameters>(v: __m512i, res: &mut [MontyField31<FP>]) {
+    debug_assert!(res.len() >= 5);
+    unsafe {
+        let v256 = x86_64::_mm512_castsi512_si256(v);
+        x86_64::_mm_storeu_si128(
+            res.as_mut_ptr().cast(),
+            x86_64::_mm256_castsi256_si128(v256),
+        );
+        let hi = x86_64::_mm256_extracti128_si256::<1>(v256);
+        res[4] = MontyField31::new_monty(x86_64::_mm_cvtsi128_si32(hi) as u32);
+    }
+}
+
+/// Load 8 `MontyField31` elements into lanes `0..8` of a zero-extended 512-bit vector.
+#[inline(always)]
+unsafe fn load_8_epi32<FP: FieldParameters>(a: &[MontyField31<FP>]) -> __m512i {
+    debug_assert!(a.len() >= 8);
+    unsafe {
+        let v256 = x86_64::_mm256_loadu_si256(a.as_ptr().cast());
+        x86_64::_mm512_zextsi256_si512(v256)
+    }
+}
+
+/// Store the low 8 `u32` lanes of a 512-bit vector directly into `res`.
+#[inline(always)]
+unsafe fn store_8_epi32<FP: FieldParameters>(v: __m512i, res: &mut [MontyField31<FP>]) {
+    debug_assert!(res.len() >= 8);
+    unsafe {
+        x86_64::_mm256_storeu_si256(res.as_mut_ptr().cast(), x86_64::_mm512_castsi512_si256(v));
     }
 }
 
@@ -1696,7 +1764,66 @@ pub(crate) fn quartic_mul_packed<FP, const WIDTH: usize>(
     res[3] = dot_product[7];
 }
 
-/// Multiplication in a quintic binomial extension field.
+/// Squaring in a quartic binomial extension field (`X^4 - W`).
+#[inline]
+pub(crate) fn quartic_square_packed<FP, const WIDTH: usize>(
+    a: &[MontyField31<FP>; WIDTH],
+    res: &mut [MontyField31<FP>; WIDTH],
+) where
+    FP: FieldParameters + BinomialExtensionData<WIDTH>,
+{
+    assert_eq!(WIDTH, 4);
+
+    let w_a2 = FP::mul_w(a[2]);
+    let w_a3 = FP::mul_w(a[3]);
+
+    // Constant term = a0*a0 + a2*(w*a2) + (2*a1)*(w*a3)
+    // Linear term   = (2*a0)*a1 + (2*a2)*(w*a3)
+    // Square term   = a1*a1 + a3*(w*a3) + (2*a0)*a2
+    // Cubic term    = (2*a0)*a3 + (2*a1)*a2
+    unsafe {
+        let a128 = load_4_epi32(a);
+        let p128 = x86_64::_mm512_castsi512_si128(FP::PACKED_P);
+        let a_sum = x86_64::_mm_add_epi32(a128, a128);
+        let a_dbl128 = x86_64::_mm_min_epu32(a_sum, x86_64::_mm_sub_epi32(a_sum, p128));
+        let t_lhs =
+            x86_64::_mm256_inserti128_si256::<1>(x86_64::_mm256_castsi128_si256(a128), a_dbl128);
+
+        let wa128 = x86_64::_mm_setr_epi32(w_a2.value as i32, w_a3.value as i32, 0, 0);
+        let t_rhs =
+            x86_64::_mm256_inserti128_si256::<1>(x86_64::_mm256_castsi128_si256(a128), wa128);
+
+        let idx_l0: __m256i = transmute([0u32, 0, 4, 0, 1, 0, 4, 0]);
+        let idx_r0: __m256i = transmute([0u32, 0, 1, 0, 1, 0, 3, 0]);
+        let idx_l1: __m256i = transmute([2u32, 0, 6, 0, 3, 0, 5, 0]);
+        let idx_r1: __m256i = transmute([4u32, 0, 5, 0, 5, 0, 2, 0]);
+        let idx_l2: __m256i = transmute([5u32, 0, 0, 0, 4, 0, 0, 0]);
+        let idx_r2: __m256i = transmute([5u32, 0, 6, 0, 2, 0, 6, 0]);
+        let pack_odd: __m256i = transmute([1u32, 3, 5, 7, 0, 0, 0, 0]);
+
+        let m0 = x86_64::_mm256_mul_epu32(
+            x86_64::_mm256_permutevar8x32_epi32(t_lhs, idx_l0),
+            x86_64::_mm256_permutevar8x32_epi32(t_rhs, idx_r0),
+        );
+        let m1 = x86_64::_mm256_mul_epu32(
+            x86_64::_mm256_permutevar8x32_epi32(t_lhs, idx_l1),
+            x86_64::_mm256_permutevar8x32_epi32(t_rhs, idx_r1),
+        );
+        let m2 = x86_64::_mm256_mul_epu32(
+            x86_64::_mm256_permutevar8x32_epi32(t_lhs, idx_l2),
+            x86_64::_mm256_permutevar8x32_epi32(t_rhs, idx_r2),
+        );
+
+        // At most 3 products per lane: `<= 3*(P - 1)^2 < 2 * 2^32 * P < 2^64`.
+        let dot = x86_64::_mm256_add_epi64(x86_64::_mm256_add_epi64(m0, m1), m2);
+
+        let red = monty_red_64_to_odd32_256::<FP>(dot);
+        let packed = x86_64::_mm256_permutevar8x32_epi32(red, pack_odd);
+        store_4_epi32(x86_64::_mm256_castsi256_si128(packed), res);
+    }
+}
+
+/// Multiplication in a quintic binomial extension field (`X^5 - W`).
 #[inline]
 pub(crate) fn quintic_mul_packed<FP, const WIDTH: usize>(
     a: &[MontyField31<FP>; WIDTH],
@@ -1705,143 +1832,238 @@ pub(crate) fn quintic_mul_packed<FP, const WIDTH: usize>(
 ) where
     FP: FieldParameters + BinomialExtensionData<WIDTH>,
 {
-    // TODO: It's plausible that this could be improved by folding the computation of packed_b into
-    // the custom AVX512 implementation. Moreover, AVX512 is really a bit to large so we are wasting a lot
-    // of space. A custom implementation which mixes AVX512 and AVX2 code might well be able to
-    // improve one that is here.
     assert_eq!(WIDTH, 5);
-    let zero = MontyField31::<FP>::ZERO;
-    let w_b1 = FP::mul_w(b[1]);
-    let w_b2 = FP::mul_w(b[2]);
-    let w_b3 = FP::mul_w(b[3]);
-    let w_b4 = FP::mul_w(b[4]);
 
     // Constant term = a0*b0 + w(a1*b4 + a2*b3 + a3*b2 + a4*b1)
-    // Linear term = a0*b1 + a1*b0 + w(a2*b4 + a3*b3 + a4*b2)
-    // Square term = a0*b2 + a1*b1 + a2*b0 + w(a3*b4 + a4*b3)
-    // Cubic term = a0*b3 + a1*b2 + a2*b1 + a3*b0 + w*a4*b4
-    // Quartic term = a0*b4 + a1*b3 + a2*b2 + a3*b1 + a4*b0
+    // Linear term   = a0*b1 + a1*b0 + w(a2*b4 + a3*b3 + a4*b2)
+    // Square term   = a0*b2 + a1*b1 + a2*b0 + w(a3*b4 + a4*b3)
+    // Cubic term    = a0*b3 + a1*b2 + a2*b1 + a3*b0 + w*a4*b4
+    // Quartic term  = a0*b4 + a1*b3 + a2*b2 + a3*b1 + a4*b0
+    //
+    // Compute all 5 coefficients directly in the low 5 64-bit lanes of a single `__m512i`,
+    // fold the 4-term partial sum below `2^32 * P`, add the 5th term, and perform one
+    // 64-bit-lane Montgomery reduction.
+    unsafe {
+        let b_vec = load_5_epi32(b);
+        let wb_vec = FP::mul_w(PackedMontyField31AVX512::from_vector(b_vec)).to_vector();
+        let table = x86_64::_mm512_inserti64x4::<1>(b_vec, x86_64::_mm512_castsi512_si256(wb_vec));
 
-    // Each packed vector can do 8 multiplications at once. As we have
-    // 25 multiplications to do we will need to use at least 3 packed vectors
-    // but we might as well use 4 so we can make use of dot_product_2.
-    // TODO: This can probably be improved by using a custom function.
-    let lhs = [
-        PackedMontyField31AVX512([
-            a[0], a[1], a[0], a[1], a[2], a[3], a[0], a[1], a[2], a[3], a[4], a[4], a[4], a[4],
-            a[4], zero,
-        ]),
-        PackedMontyField31AVX512([
-            a[2], a[3], a[2], a[3], a[0], a[1], a[2], a[3], a[0], a[1], zero, zero, zero, zero,
-            zero, zero,
-        ]),
-    ];
-    let rhs = [
-        PackedMontyField31AVX512([
-            b[0], w_b4, b[1], b[0], b[0], w_b4, b[3], b[2], b[2], b[1], w_b1, w_b2, w_b3, w_b4,
-            b[0], zero,
-        ]),
-        PackedMontyField31AVX512([
-            w_b3, w_b2, w_b4, w_b3, b[2], b[1], b[1], b[0], b[4], b[3], zero, zero, zero, zero,
-            zero, zero,
-        ]),
-    ];
+        let idx0: __m512i = transmute([0u32, 0, 1, 0, 2, 0, 3, 0, 4, 0, 0, 0, 0, 0, 0, 0]);
+        let idx1: __m512i = transmute([12u32, 0, 0, 0, 1, 0, 2, 0, 3, 0, 0, 0, 0, 0, 0, 0]);
+        let idx2: __m512i = transmute([11u32, 0, 12, 0, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+        let idx3: __m512i = transmute([10u32, 0, 11, 0, 12, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        let idx4: __m512i = transmute([9u32, 0, 10, 0, 11, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let pack_odd: __m512i = transmute([1u32, 3, 5, 7, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
-    let dot = unsafe { PackedMontyField31AVX512::from_vector(dot_product_2(lhs, rhs)).0 };
+        let lhs0 = x86_64::_mm512_set1_epi32(a[0].value as i32);
+        let lhs1 = x86_64::_mm512_set1_epi32(a[1].value as i32);
+        let lhs2 = x86_64::_mm512_set1_epi32(a[2].value as i32);
+        let lhs3 = x86_64::_mm512_set1_epi32(a[3].value as i32);
+        let lhs4 = x86_64::_mm512_set1_epi32(a[4].value as i32);
 
-    let sumand1 =
-        PackedMontyField31AVX512::from_monty_array([dot[0], dot[2], dot[4], dot[6], dot[8]]);
-    let sumand2 =
-        PackedMontyField31AVX512::from_monty_array([dot[1], dot[3], dot[5], dot[7], dot[9]]);
-    let sumand3 =
-        PackedMontyField31AVX512::from_monty_array([dot[10], dot[11], dot[12], dot[13], dot[14]]);
-    let sum = sumand1 + sumand2 + sumand3;
+        let m0 = x86_64::_mm512_mul_epu32(lhs0, x86_64::_mm512_permutexvar_epi32(idx0, table));
+        let m1 = x86_64::_mm512_mul_epu32(lhs1, x86_64::_mm512_permutexvar_epi32(idx1, table));
+        let m2 = x86_64::_mm512_mul_epu32(lhs2, x86_64::_mm512_permutexvar_epi32(idx2, table));
+        let m3 = x86_64::_mm512_mul_epu32(lhs3, x86_64::_mm512_permutexvar_epi32(idx3, table));
+        let m4 = x86_64::_mm512_mul_epu32(lhs4, x86_64::_mm512_permutexvar_epi32(idx4, table));
 
-    res.copy_from_slice(&sum.0[..5]);
+        // `s03 <= 4*(P - 1)^2 < 2 * 2^32 * P`; folding brings it below `2^32 * P`,
+        // so `s03_f + m4 < 2^32 * P + P^2 < 2 * 2^32 * P < 2^64`.
+        let s03 = x86_64::_mm512_add_epi64(
+            x86_64::_mm512_add_epi64(m0, m1),
+            x86_64::_mm512_add_epi64(m2, m3),
+        );
+        let dot = x86_64::_mm512_add_epi64(fold_wide_min::<FP>(s03), m4);
+
+        let red = monty_red_64_to_odd32::<FP>(dot);
+        let packed = x86_64::_mm512_permutexvar_epi32(pack_odd, red);
+        store_5_epi32(packed, res);
+    }
 }
 
-/// Multiplication in the quintic trinomial extension field (X^5 + X^2 - 1).
+/// Squaring in a quintic binomial extension field (`X^5 - W`).
+#[inline]
+pub(crate) fn quintic_square_packed<FP, const WIDTH: usize>(
+    a: &[MontyField31<FP>; WIDTH],
+    res: &mut [MontyField31<FP>; WIDTH],
+) where
+    FP: FieldParameters + BinomialExtensionData<WIDTH>,
+{
+    assert_eq!(WIDTH, 5);
+
+    // Every coefficient is a 3-term dot product:
+    // c0 = a0*a0 + (2*a1)*(w*a4) + (2*a2)*(w*a3)
+    // c1 = a3*(w*a3) + (2*a0)*a1 + (2*a2)*(w*a4)
+    // c2 = a1*a1 + (2*a0)*a2 + (2*a3)*(w*a4)
+    // c3 = a4*(w*a4) + (2*a0)*a3 + (2*a1)*a2
+    // c4 = a2*a2 + (2*a0)*a4 + (2*a1)*a3
+    unsafe {
+        let a_vec = load_5_epi32(a);
+        let a_dbl = mm512_mod_add(a_vec, a_vec, FP::PACKED_P);
+        let wa_vec = FP::mul_w(PackedMontyField31AVX512::from_vector(a_vec)).to_vector();
+
+        let t_lhs = x86_64::_mm512_inserti64x4::<1>(a_vec, x86_64::_mm512_castsi512_si256(a_dbl));
+        let t_rhs = x86_64::_mm512_inserti64x4::<1>(a_vec, x86_64::_mm512_castsi512_si256(wa_vec));
+
+        let idx_l0: __m512i = transmute([0u32, 0, 3, 0, 1, 0, 4, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+        let idx_r0: __m512i = transmute([0u32, 0, 11, 0, 1, 0, 12, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+        let idx_l1: __m512i = transmute([9u32, 0, 8, 0, 8, 0, 8, 0, 8, 0, 0, 0, 0, 0, 0, 0]);
+        let idx_r1: __m512i = transmute([12u32, 0, 1, 0, 2, 0, 3, 0, 4, 0, 0, 0, 0, 0, 0, 0]);
+        let idx_l2: __m512i = transmute([10u32, 0, 10, 0, 11, 0, 9, 0, 9, 0, 0, 0, 0, 0, 0, 0]);
+        let idx_r2: __m512i = transmute([11u32, 0, 12, 0, 12, 0, 2, 0, 3, 0, 0, 0, 0, 0, 0, 0]);
+        let pack_odd: __m512i = transmute([1u32, 3, 5, 7, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+        let m0 = x86_64::_mm512_mul_epu32(
+            x86_64::_mm512_permutexvar_epi32(idx_l0, t_lhs),
+            x86_64::_mm512_permutexvar_epi32(idx_r0, t_rhs),
+        );
+        let m1 = x86_64::_mm512_mul_epu32(
+            x86_64::_mm512_permutexvar_epi32(idx_l1, t_lhs),
+            x86_64::_mm512_permutexvar_epi32(idx_r1, t_rhs),
+        );
+        let m2 = x86_64::_mm512_mul_epu32(
+            x86_64::_mm512_permutexvar_epi32(idx_l2, t_lhs),
+            x86_64::_mm512_permutexvar_epi32(idx_r2, t_rhs),
+        );
+
+        // Exactly 3 products per lane: `<= 3*(P - 1)^2 < 2 * 2^32 * P < 2^64` (no fold needed).
+        let dot = x86_64::_mm512_add_epi64(x86_64::_mm512_add_epi64(m0, m1), m2);
+
+        let red = monty_red_64_to_odd32::<FP>(dot);
+        let packed = x86_64::_mm512_permutexvar_epi32(pack_odd, red);
+        store_5_epi32(packed, res);
+    }
+}
+
+/// Multiplication in the quintic trinomial extension field (`X^5 + X^2 - 1`).
 #[inline]
 pub(crate) fn quintic_mul_packed_trinomial<FP: FieldParameters>(
     a: &[MontyField31<FP>; 5],
     b: &[MontyField31<FP>; 5],
     res: &mut [MontyField31<FP>; 5],
 ) {
-    let zero = MontyField31::<FP>::ZERO;
-    let b0_minus_b3 = b[0] - b[3];
-    let b1_minus_b4 = b[1] - b[4];
-    let b4_minus_b2 = b[4] - b[2];
-    let b3_plus_b4_minus_b_1 = b[3] - b1_minus_b4;
+    // Using `X^5 = 1 - X^2`, `X^6 = X - X^3`, `X^7 = X^2 - X^4`, `X^8 = X^3 + X^2 - 1`:
+    // c0 = a0*b0 + a1*b4 + a2*b3 + a3*b2 + a4*(b1 - b4)
+    // c1 = a0*b1 + a1*b0 + a2*b4 + a3*b3 + a4*b2
+    // c2 = a0*b2 + a1*(b1 - b4) + a2*(b0 - b3) + a3*(b4 - b2) + a4*(b3 - b1 + b4)
+    // c3 = a0*b3 + a1*b2 + a2*(b1 - b4) + a3*(b0 - b3) + a4*(b4 - b2)
+    // c4 = a0*b4 + a1*b3 + a2*b2 + a3*(b1 - b4) + a4*(b0 - b3)
+    unsafe {
+        let b_vec = load_5_epi32(b);
 
-    // Constant term = a0*b0 + a1*b4 + a2*b3 + a3*b2 + a4*b1 - a4*b4
-    // Linear term = a0*b1 + a1*b0 + a2*b4 + a3*b3 + a4*b2
-    // Square term = a0*b2 + a1*b1 - a1*b4 + a2*b0 - a2*b3 + a3*b4 - a3*b2 + a4*b3 - a4*b1 + a4*b4
-    // Cubic term = a0*b3 + a1*b2 + a2*b1 - a2*b4 + a3*b0 - a3*b3 + a4*b4 - a4*b2
-    // Quartic term = a0*b4 + a1*b3 + a2*b2 + a3*b1 - a3*b4 + a4*b0 - a4*b3
+        // Compute `[b0 - b3, b1 - b4, b4 - b2]` in lanes `[5, 6, 7]` in registers.
+        let sub_l_idx: __m512i = transmute([0u32, 0, 0, 0, 0, 0, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let sub_r_idx: __m512i = transmute([0u32, 0, 0, 0, 0, 3, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let d012 = mm512_mod_sub(
+            x86_64::_mm512_permutexvar_epi32(sub_l_idx, b_vec),
+            x86_64::_mm512_permutexvar_epi32(sub_r_idx, b_vec),
+            FP::PACKED_P,
+        );
+        let t1 = x86_64::_mm512_mask_blend_epi32(0b0000_0000_1110_0000, b_vec, d012);
 
-    let lhs = [
-        PackedMontyField31AVX512([
-            a[0], a[2], a[0], a[2], a[0], a[2], a[0], a[2], a[0], a[2], a[4], a[4], a[4], a[4],
-            a[4], zero,
-        ]),
-        PackedMontyField31AVX512([
-            a[1], a[3], a[1], a[3], a[1], a[3], a[1], a[3], a[1], a[3], zero, zero, zero, zero,
-            zero, zero,
-        ]),
-    ];
-    let rhs = [
-        PackedMontyField31AVX512([
-            b[0],
-            b[3],
-            b[1],
-            b[4],
-            b[2],
-            b0_minus_b3,
-            b[3],
-            b1_minus_b4,
-            b[4],
-            b[2],
-            b1_minus_b4,
-            b[2],
-            b3_plus_b4_minus_b_1,
-            b4_minus_b2,
-            b0_minus_b3,
-            zero,
-        ]),
-        PackedMontyField31AVX512([
-            b[4],
-            b[2],
-            b[0],
-            b[3],
-            b1_minus_b4,
-            b4_minus_b2,
-            b[2],
-            b0_minus_b3,
-            b[3],
-            b1_minus_b4,
-            zero,
-            zero,
-            zero,
-            zero,
-            zero,
-            zero,
-        ]),
-    ];
+        // Compute `b3 - (b1 - b4)` in lane 8.
+        let d3_l_idx: __m512i = transmute([0u32, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]);
+        let d3_r_idx: __m512i = transmute([0u32, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let d3 = mm512_mod_sub(
+            x86_64::_mm512_permutexvar_epi32(d3_l_idx, t1),
+            x86_64::_mm512_permutexvar_epi32(d3_r_idx, t1),
+            FP::PACKED_P,
+        );
+        let table = x86_64::_mm512_mask_blend_epi32(1 << 8, t1, d3);
 
-    let dot = unsafe { PackedMontyField31AVX512::from_vector(dot_product_2(lhs, rhs)).0 };
+        let idx0: __m512i = transmute([0u32, 0, 1, 0, 2, 0, 3, 0, 4, 0, 0, 0, 0, 0, 0, 0]);
+        let idx1: __m512i = transmute([4u32, 0, 0, 0, 6, 0, 2, 0, 3, 0, 0, 0, 0, 0, 0, 0]);
+        let idx2: __m512i = transmute([3u32, 0, 4, 0, 5, 0, 6, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+        let idx3: __m512i = transmute([2u32, 0, 3, 0, 7, 0, 5, 0, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let idx4: __m512i = transmute([6u32, 0, 2, 0, 8, 0, 7, 0, 5, 0, 0, 0, 0, 0, 0, 0]);
+        let pack_odd: __m512i = transmute([1u32, 3, 5, 7, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
-    let sumand1 =
-        PackedMontyField31AVX512::from_monty_array([dot[0], dot[2], dot[4], dot[6], dot[8]]);
-    let sumand2 =
-        PackedMontyField31AVX512::from_monty_array([dot[1], dot[3], dot[5], dot[7], dot[9]]);
-    let sumand3 =
-        PackedMontyField31AVX512::from_monty_array([dot[10], dot[11], dot[12], dot[13], dot[14]]);
-    let sum = sumand1 + sumand2 + sumand3;
+        let lhs0 = x86_64::_mm512_set1_epi32(a[0].value as i32);
+        let lhs1 = x86_64::_mm512_set1_epi32(a[1].value as i32);
+        let lhs2 = x86_64::_mm512_set1_epi32(a[2].value as i32);
+        let lhs3 = x86_64::_mm512_set1_epi32(a[3].value as i32);
+        let lhs4 = x86_64::_mm512_set1_epi32(a[4].value as i32);
 
-    res.copy_from_slice(&sum.0[..5]);
+        let m0 = x86_64::_mm512_mul_epu32(lhs0, x86_64::_mm512_permutexvar_epi32(idx0, table));
+        let m1 = x86_64::_mm512_mul_epu32(lhs1, x86_64::_mm512_permutexvar_epi32(idx1, table));
+        let m2 = x86_64::_mm512_mul_epu32(lhs2, x86_64::_mm512_permutexvar_epi32(idx2, table));
+        let m3 = x86_64::_mm512_mul_epu32(lhs3, x86_64::_mm512_permutexvar_epi32(idx3, table));
+        let m4 = x86_64::_mm512_mul_epu32(lhs4, x86_64::_mm512_permutexvar_epi32(idx4, table));
+
+        let s03 = x86_64::_mm512_add_epi64(
+            x86_64::_mm512_add_epi64(m0, m1),
+            x86_64::_mm512_add_epi64(m2, m3),
+        );
+        let dot = x86_64::_mm512_add_epi64(fold_wide_min::<FP>(s03), m4);
+
+        let red = monty_red_64_to_odd32::<FP>(dot);
+        let packed = x86_64::_mm512_permutexvar_epi32(pack_odd, red);
+        store_5_epi32(packed, res);
+    }
 }
 
-/// Multiplication in an octic binomial extension field.
+/// Squaring in the quintic trinomial extension field (`X^5 + X^2 - 1`).
+#[inline]
+pub(crate) fn quintic_square_packed_trinomial<FP: FieldParameters>(
+    a: &[MontyField31<FP>; 5],
+    res: &mut [MontyField31<FP>; 5],
+) {
+    // Every coefficient of `a^2 mod (X^5 + X^2 - 1)` factors into a 3-term dot product:
+    // c0 = a0*a0 + (2*a1 - a4)*a4 + (2*a2)*a3
+    // c1 = a3*a3 + (2*a0)*a1 + (2*a2)*a4
+    // c2 = (a1 - 2*a4)*a1 + (2*a3 + a4)*a4 + (2*a2)*(a0 - a3)
+    // c3 = a4*a4 + (2*a0 - a3)*a3 + (2*a2)*(a1 - a4)
+    // c4 = a2*a2 + (2*a1)*a3 + (2*a4)*(a0 - a3)
+    unsafe {
+        let a_vec = load_5_epi32(a);
+        let a_dbl = mm512_mod_add(a_vec, a_vec, FP::PACKED_P);
+        // `base` holds `a0..a4` in lanes `0..5` and `2*a0..2*a4` in lanes `8..13`.
+        let base = x86_64::_mm512_inserti64x4::<1>(a_vec, x86_64::_mm512_castsi512_si256(a_dbl));
+
+        // Compute `[a0-a3, a1-a4, 2*a1-a4, a1-2*a4, 2*a0-a3]` in free lanes `[5, 6, 7, 13, 14]`
+        // and `2*a3 + a4` in lane `15`, reusing the same two permutations.
+        let op_l_idx: __m512i = transmute([0u32, 0, 0, 0, 0, 0, 1, 9, 0, 0, 0, 0, 0, 1, 8, 11]);
+        let op_r_idx: __m512i = transmute([0u32, 0, 0, 0, 0, 3, 4, 4, 0, 0, 0, 0, 0, 12, 3, 4]);
+        let op_l = x86_64::_mm512_permutexvar_epi32(op_l_idx, base);
+        let op_r = x86_64::_mm512_permutexvar_epi32(op_r_idx, base);
+
+        let diffs = mm512_mod_sub(op_l, op_r, FP::PACKED_P);
+        let sum15 = mm512_mod_add(op_l, op_r, FP::PACKED_P);
+
+        let table = x86_64::_mm512_mask_blend_epi32(0b0110_0000_1110_0000, base, diffs);
+        let table = x86_64::_mm512_mask_blend_epi32(0b1000_0000_0000_0000, table, sum15);
+
+        let idx_l0: __m512i = transmute([0u32, 0, 3, 0, 13, 0, 4, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+        let idx_r0: __m512i = transmute([0u32, 0, 3, 0, 1, 0, 4, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+        let idx_l1: __m512i = transmute([7u32, 0, 8, 0, 15, 0, 14, 0, 9, 0, 0, 0, 0, 0, 0, 0]);
+        let idx_r1: __m512i = transmute([4u32, 0, 1, 0, 4, 0, 3, 0, 3, 0, 0, 0, 0, 0, 0, 0]);
+        let idx_l2: __m512i = transmute([10u32, 0, 10, 0, 10, 0, 10, 0, 12, 0, 0, 0, 0, 0, 0, 0]);
+        let idx_r2: __m512i = transmute([3u32, 0, 4, 0, 5, 0, 6, 0, 5, 0, 0, 0, 0, 0, 0, 0]);
+        let pack_odd: __m512i = transmute([1u32, 3, 5, 7, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+        let m0 = x86_64::_mm512_mul_epu32(
+            x86_64::_mm512_permutexvar_epi32(idx_l0, table),
+            x86_64::_mm512_permutexvar_epi32(idx_r0, table),
+        );
+        let m1 = x86_64::_mm512_mul_epu32(
+            x86_64::_mm512_permutexvar_epi32(idx_l1, table),
+            x86_64::_mm512_permutexvar_epi32(idx_r1, table),
+        );
+        let m2 = x86_64::_mm512_mul_epu32(
+            x86_64::_mm512_permutexvar_epi32(idx_l2, table),
+            x86_64::_mm512_permutexvar_epi32(idx_r2, table),
+        );
+
+        // Exactly 3 products per lane: `<= 3*(P - 1)^2 < 2 * 2^32 * P < 2^64` (no fold needed).
+        let dot = x86_64::_mm512_add_epi64(x86_64::_mm512_add_epi64(m0, m1), m2);
+
+        let red = monty_red_64_to_odd32::<FP>(dot);
+        let packed = x86_64::_mm512_permutexvar_epi32(pack_odd, red);
+        store_5_epi32(packed, res);
+    }
+}
+
+/// Multiplication in an octic binomial extension field (`X^8 - W`).
 #[inline]
 pub(crate) fn octic_mul_packed<FP, const WIDTH: usize>(
     a: &[MontyField31<FP>; WIDTH],
@@ -1850,78 +2072,146 @@ pub(crate) fn octic_mul_packed<FP, const WIDTH: usize>(
 ) where
     FP: FieldParameters + BinomialExtensionData<WIDTH>,
 {
-    // TODO: This could likely be optimised further with more effort.
-    // in particular it would benefit from a custom AVX2 implementation.
     assert_eq!(WIDTH, 8);
-    let packed_b = PackedMontyField31AVX512::from_monty_array(*b);
-    let w_b = FP::mul_w(packed_b).0;
 
-    // Constant coefficient = a0*b0 + w(a1*b7 + ... + a7*b1)
-    // Linear coefficient = a0*b1 + a1*b0 + w(a2*b7 + ... + a7*b2)
-    // Square coefficient = a0*b2 + .. + a2*b0 + w(a3*b7 + ... + a7*b3)
-    // Cube coefficient = a0*b3 + .. + a3*b0 + w(a4*b7 + ... + a7*b4)
-    // Quartic coefficient = a0*b4 + ... + a4*b0 + w(a5*b7 + ... + a7*b5)
-    // Quintic coefficient = a0*b5 + ... + a5*b0 + w(a6*b7 + ... + a7*b6)
-    // Sextic coefficient = a0*b6 + ... + a6*b0 + w*a7*b7
-    // Final coefficient = a0*b7 + ... + a7*b0
-    // The i'th 64 bit chunk of the _mm512 vector will compute the i'th coefficient.
-    let lhs = [
-        PackedMontyField31AVX512([
-            a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[0], a[1], a[2], a[3], a[4], a[5],
-            a[6], a[7],
-        ]),
-        PackedMontyField31AVX512([
-            a[2], a[3], a[4], a[5], a[6], a[7], a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
-            a[0], a[1],
-        ]),
-        PackedMontyField31AVX512([
-            a[4], a[5], a[6], a[7], a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[0], a[1],
-            a[2], a[3],
-        ]),
-        PackedMontyField31AVX512([
-            a[6], a[7], a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[0], a[1], a[2], a[3],
-            a[4], a[5],
-        ]),
-    ];
-    let rhs = [
-        PackedMontyField31AVX512([
-            b[0], w_b[7], w_b[7], w_b[6], w_b[6], w_b[5], w_b[5], w_b[4], b[4], b[3], b[3], b[2],
-            b[2], b[1], b[1], b[0],
-        ]),
-        PackedMontyField31AVX512([
-            w_b[6], w_b[5], w_b[5], w_b[4], w_b[4], w_b[3], b[3], b[2], b[2], b[1], b[1], b[0],
-            b[0], w_b[7], b[7], b[6],
-        ]),
-        PackedMontyField31AVX512([
-            w_b[4], w_b[3], w_b[3], w_b[2], b[2], b[1], b[1], b[0], b[0], w_b[7], w_b[7], w_b[6],
-            b[6], b[5], b[5], b[4],
-        ]),
-        PackedMontyField31AVX512([
-            w_b[2], w_b[1], b[1], b[0], b[0], w_b[7], w_b[7], w_b[6], w_b[6], w_b[5], b[5], b[4],
-            b[4], b[3], b[3], b[2],
-        ]),
-    ];
+    // All 8 output coefficients fit directly in the 8 64-bit lanes of a single `__m512i`.
+    // Splitting the 8 terms into two 4-term groups folded below `2^32 * P` lets all 8
+    // coefficients share one single 64-bit-lane Montgomery reduction.
+    unsafe {
+        let b_vec = load_8_epi32(b);
+        let wb_vec = FP::mul_w(PackedMontyField31AVX512::from_vector(b_vec)).to_vector();
+        let table = x86_64::_mm512_inserti64x4::<1>(b_vec, x86_64::_mm512_castsi512_si256(wb_vec));
 
-    // Now take the dot product of the two vectors.
-    let dot = dot_product_4(lhs, rhs);
+        let idx0: __m512i = transmute([0u32, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0]);
+        let idx1: __m512i = transmute([15u32, 0, 0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0]);
+        let idx2: __m512i = transmute([14u32, 0, 15, 0, 0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0]);
+        let idx3: __m512i = transmute([13u32, 0, 14, 0, 15, 0, 0, 0, 1, 0, 2, 0, 3, 0, 4, 0]);
+        let idx4: __m512i = transmute([12u32, 0, 13, 0, 14, 0, 15, 0, 0, 0, 1, 0, 2, 0, 3, 0]);
+        let idx5: __m512i = transmute([11u32, 0, 12, 0, 13, 0, 14, 0, 15, 0, 0, 0, 1, 0, 2, 0]);
+        let idx6: __m512i = transmute([10u32, 0, 11, 0, 12, 0, 13, 0, 14, 0, 15, 0, 0, 0, 1, 0]);
+        let idx7: __m512i = transmute([9u32, 0, 10, 0, 11, 0, 12, 0, 13, 0, 14, 0, 15, 0, 0, 0]);
+        let pack_odd: __m512i = transmute([1u32, 3, 5, 7, 9, 11, 13, 15, 0, 0, 0, 0, 0, 0, 0, 0]);
 
-    // It remains to sum the 32 bit halves of the 64 bit chunks together.
-    let total = unsafe {
-        // We could do this via putting the relevant pieces into a __mm256 vectors but
-        // the data fiddling seems to be more expensive than just doing the naive thing.
-        let swizzled_dot = x86_64::_mm512_shuffle_epi32::<0b10110001>(dot);
-        let sum = mm512_mod_add(dot, swizzled_dot, FP::PACKED_P);
-        PackedMontyField31AVX512::<FP>::from_vector(sum)
-    };
+        let m0 = x86_64::_mm512_mul_epu32(
+            x86_64::_mm512_set1_epi32(a[0].value as i32),
+            x86_64::_mm512_permutexvar_epi32(idx0, table),
+        );
+        let m1 = x86_64::_mm512_mul_epu32(
+            x86_64::_mm512_set1_epi32(a[1].value as i32),
+            x86_64::_mm512_permutexvar_epi32(idx1, table),
+        );
+        let m2 = x86_64::_mm512_mul_epu32(
+            x86_64::_mm512_set1_epi32(a[2].value as i32),
+            x86_64::_mm512_permutexvar_epi32(idx2, table),
+        );
+        let m3 = x86_64::_mm512_mul_epu32(
+            x86_64::_mm512_set1_epi32(a[3].value as i32),
+            x86_64::_mm512_permutexvar_epi32(idx3, table),
+        );
+        let s03 = x86_64::_mm512_add_epi64(
+            x86_64::_mm512_add_epi64(m0, m1),
+            x86_64::_mm512_add_epi64(m2, m3),
+        );
 
-    res[0] = total.0[0];
-    res[1] = total.0[2];
-    res[2] = total.0[4];
-    res[3] = total.0[6];
-    res[4] = total.0[8];
-    res[5] = total.0[10];
-    res[6] = total.0[12];
-    res[7] = total.0[14];
+        let m4 = x86_64::_mm512_mul_epu32(
+            x86_64::_mm512_set1_epi32(a[4].value as i32),
+            x86_64::_mm512_permutexvar_epi32(idx4, table),
+        );
+        let m5 = x86_64::_mm512_mul_epu32(
+            x86_64::_mm512_set1_epi32(a[5].value as i32),
+            x86_64::_mm512_permutexvar_epi32(idx5, table),
+        );
+        let m6 = x86_64::_mm512_mul_epu32(
+            x86_64::_mm512_set1_epi32(a[6].value as i32),
+            x86_64::_mm512_permutexvar_epi32(idx6, table),
+        );
+        let m7 = x86_64::_mm512_mul_epu32(
+            x86_64::_mm512_set1_epi32(a[7].value as i32),
+            x86_64::_mm512_permutexvar_epi32(idx7, table),
+        );
+        let s47 = x86_64::_mm512_add_epi64(
+            x86_64::_mm512_add_epi64(m4, m5),
+            x86_64::_mm512_add_epi64(m6, m7),
+        );
+
+        let dot = x86_64::_mm512_add_epi64(fold_wide_min::<FP>(s03), fold_wide_min::<FP>(s47));
+
+        let red = monty_red_64_to_odd32::<FP>(dot);
+        let packed = x86_64::_mm512_permutexvar_epi32(pack_odd, red);
+        store_8_epi32(packed, res);
+    }
+}
+
+/// Squaring in an octic binomial extension field (`X^8 - W`).
+#[inline]
+pub(crate) fn octic_square_packed<FP, const WIDTH: usize>(
+    a: &[MontyField31<FP>; WIDTH],
+    res: &mut [MontyField31<FP>; WIDTH],
+) where
+    FP: FieldParameters + BinomialExtensionData<WIDTH>,
+{
+    assert_eq!(WIDTH, 8);
+
+    // c0 = a0*a0 + (2*a1)*(w*a7) + (2*a2)*(w*a6) + (2*a3)*(w*a5) + a4*(w*a4)
+    // c1 = (2*a0)*a1 + (2*a2)*(w*a7) + (2*a3)*(w*a6) + (2*a4)*(w*a5)
+    // c2 = (2*a0)*a2 + a1*a1 + (2*a3)*(w*a7) + (2*a4)*(w*a6) + a5*(w*a5)
+    // c3 = (2*a0)*a3 + (2*a1)*a2 + (2*a4)*(w*a7) + (2*a5)*(w*a6)
+    // c4 = (2*a0)*a4 + (2*a1)*a3 + a2*a2 + (2*a5)*(w*a7) + a6*(w*a6)
+    // c5 = (2*a0)*a5 + (2*a1)*a4 + (2*a2)*a3 + (2*a6)*(w*a7)
+    // c6 = (2*a0)*a6 + (2*a1)*a5 + (2*a2)*a4 + a3*a3 + a7*(w*a7)
+    // c7 = (2*a0)*a7 + (2*a1)*a6 + (2*a2)*a5 + (2*a3)*a4
+    unsafe {
+        let a_vec = load_8_epi32(a);
+        let a_dbl = mm512_mod_add(a_vec, a_vec, FP::PACKED_P);
+        let wa_vec = FP::mul_w(PackedMontyField31AVX512::from_vector(a_vec)).to_vector();
+
+        let t_lhs = x86_64::_mm512_inserti64x4::<1>(a_vec, x86_64::_mm512_castsi512_si256(a_dbl));
+        let t_rhs = x86_64::_mm512_inserti64x4::<1>(a_vec, x86_64::_mm512_castsi512_si256(wa_vec));
+
+        let idx_l0: __m512i = transmute([0u32, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0]);
+        let idx_r0: __m512i = transmute([0u32, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0]);
+        let idx_l1: __m512i = transmute([9u32, 0, 10, 0, 1, 0, 9, 0, 9, 0, 9, 0, 9, 0, 9, 0]);
+        let idx_r1: __m512i = transmute([15u32, 0, 15, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0]);
+        let idx_l2: __m512i = transmute([10u32, 0, 11, 0, 11, 0, 12, 0, 2, 0, 10, 0, 10, 0, 10, 0]);
+        let idx_r2: __m512i = transmute([14u32, 0, 14, 0, 15, 0, 15, 0, 2, 0, 3, 0, 4, 0, 5, 0]);
+        let idx_l3: __m512i = transmute([11u32, 0, 12, 0, 12, 0, 13, 0, 13, 0, 14, 0, 3, 0, 11, 0]);
+        let idx_r3: __m512i = transmute([13u32, 0, 13, 0, 14, 0, 14, 0, 15, 0, 15, 0, 3, 0, 4, 0]);
+        let idx_l4: __m512i = transmute([4u32, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0]);
+        let idx_r4: __m512i = transmute([12u32, 0, 0, 0, 13, 0, 0, 0, 14, 0, 0, 0, 15, 0, 0, 0]);
+        let pack_odd: __m512i = transmute([1u32, 3, 5, 7, 9, 11, 13, 15, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+        let m0 = x86_64::_mm512_mul_epu32(
+            x86_64::_mm512_permutexvar_epi32(idx_l0, t_lhs),
+            x86_64::_mm512_permutexvar_epi32(idx_r0, t_rhs),
+        );
+        let m1 = x86_64::_mm512_mul_epu32(
+            x86_64::_mm512_permutexvar_epi32(idx_l1, t_lhs),
+            x86_64::_mm512_permutexvar_epi32(idx_r1, t_rhs),
+        );
+        let m2 = x86_64::_mm512_mul_epu32(
+            x86_64::_mm512_permutexvar_epi32(idx_l2, t_lhs),
+            x86_64::_mm512_permutexvar_epi32(idx_r2, t_rhs),
+        );
+        let m3 = x86_64::_mm512_mul_epu32(
+            x86_64::_mm512_permutexvar_epi32(idx_l3, t_lhs),
+            x86_64::_mm512_permutexvar_epi32(idx_r3, t_rhs),
+        );
+        // Zero-mask odd 64-bit lanes (32-bit lanes 2, 6, 10, 14) so only even lanes get the 5th term.
+        let m4 = x86_64::_mm512_mul_epu32(
+            x86_64::_mm512_maskz_permutexvar_epi32(0x1111, idx_l4, t_lhs),
+            x86_64::_mm512_permutexvar_epi32(idx_r4, t_rhs),
+        );
+
+        let s03 = x86_64::_mm512_add_epi64(
+            x86_64::_mm512_add_epi64(m0, m1),
+            x86_64::_mm512_add_epi64(m2, m3),
+        );
+        let dot = x86_64::_mm512_add_epi64(fold_wide_min::<FP>(s03), m4);
+
+        let red = monty_red_64_to_odd32::<FP>(dot);
+        let packed = x86_64::_mm512_permutexvar_epi32(pack_odd, red);
+        store_8_epi32(packed, res);
+    }
 }
 
 /// Multiplication by a base field element in a binomial extension field.
@@ -1936,9 +2226,6 @@ pub(crate) fn base_mul_packed<FP, const WIDTH: usize>(
     match WIDTH {
         1 => res[0] = a[0] * b,
         4 => {
-            // This could likely be sped up by a completely custom implementation of mul.
-            // Surprisingly, the current version is only slightly faster than:
-            // res.iter_mut().zip(a.iter()).for_each(|(r, a)| *r = *a * b);
             let out: [MontyField31<FP>; 8] = unsafe {
                 let lhs: __m256i =
                     transmute([a[0].value, a[1].value, a[2].value, a[3].value, 0, 0, 0, 0]);
@@ -1949,7 +2236,6 @@ pub(crate) fn base_mul_packed<FP, const WIDTH: usize>(
             res.copy_from_slice(&out[..4]);
         }
         5 => {
-            // This could likely be sped up by a completely custom implementation of mul.
             let out: [MontyField31<FP>; 8] = unsafe {
                 let lhs: __m256i = transmute([
                     a[0].value, a[1].value, a[2].value, a[3].value, a[4].value, 0, 0, 0,
@@ -1961,7 +2247,6 @@ pub(crate) fn base_mul_packed<FP, const WIDTH: usize>(
             res.copy_from_slice(&out[..5]);
         }
         8 => {
-            // This could likely be sped up by a completely custom implementation of mul.
             let out: [MontyField31<FP>; 8] = unsafe {
                 let lhs: __m256i = transmute([
                     a[0].value, a[1].value, a[2].value, a[3].value, a[4].value, a[5].value,

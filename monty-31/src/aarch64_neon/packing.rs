@@ -6,6 +6,7 @@ use core::iter::{Product, Sum};
 use core::mem::transmute;
 use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
+use p3_field::extension::{binomial_square, quintic_square};
 use p3_field::interleave::{interleave_u32, interleave_u64};
 use p3_field::op_assign_macros::{
     impl_add_assign, impl_add_base_field, impl_div_methods, impl_mul_base_field, impl_mul_methods,
@@ -1509,6 +1510,48 @@ pub(crate) fn base_mul_packed<FP, const WIDTH: usize>(
         }
         _ => panic!("Unsupported binomial extension degree: {}", WIDTH),
     }
+}
+
+/// Squaring in a quartic binomial extension field.
+#[inline]
+pub(crate) fn quartic_square_packed<FP, const WIDTH: usize>(
+    a: &[MontyField31<FP>; WIDTH],
+    res: &mut [MontyField31<FP>; WIDTH],
+) where
+    FP: FieldParameters + BinomialExtensionData<WIDTH>,
+{
+    binomial_square(a, res, FP::W);
+}
+
+/// Squaring in a quintic binomial extension field.
+#[inline]
+pub(crate) fn quintic_square_packed<FP, const WIDTH: usize>(
+    a: &[MontyField31<FP>; WIDTH],
+    res: &mut [MontyField31<FP>; WIDTH],
+) where
+    FP: FieldParameters + BinomialExtensionData<WIDTH>,
+{
+    binomial_square(a, res, FP::W);
+}
+
+/// Squaring in an octic binomial extension field.
+#[inline]
+pub(crate) fn octic_square_packed<FP, const WIDTH: usize>(
+    a: &[MontyField31<FP>; WIDTH],
+    res: &mut [MontyField31<FP>; WIDTH],
+) where
+    FP: FieldParameters + BinomialExtensionData<WIDTH>,
+{
+    binomial_square(a, res, FP::W);
+}
+
+/// Squaring in the quintic trinomial extension field (`X^5 + X^2 - 1`).
+#[inline]
+pub(crate) fn quintic_square_packed_trinomial<FP: FieldParameters>(
+    a: &[MontyField31<FP>; 5],
+    res: &mut [MontyField31<FP>; 5],
+) {
+    quintic_square(a, res);
 }
 
 /// Raise MontyField31 field elements to a small constant power `D`.
